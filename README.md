@@ -23,9 +23,6 @@ Development commits may differ from the published releases.
   56th and roughly 62 Elo short of the top 10, which starts at 3610.
 - **Go:** NGN is first among engines written in Go on both lists, ahead of
   Rodent V 1.2.
-- **Next is 0.7.0.** The network's design is Stockfish's, and nearly every rule in
-  the search is also in Stockfish; the code, the settings and the trained weights
-  are ours. In 0.7.0 we want NGN to have ideas of its own.
 
 ## Strength
 
@@ -128,7 +125,7 @@ revision metadata by default.
 NGN is GPL-3.0-only; see [LICENSE](LICENSE) and
 [LICENSE-GRANT.txt](LICENSE-GRANT.txt). Credits and historical origins are
 recorded in [NOTICE](NOTICE) and [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
-The credits for 0.6.0, first of all to the Stockfish developers, are in the
+Credits for 0.6.0 are in the
 [release's NOTICE](https://github.com/ehrlich-b/ngn-releases/blob/main/NOTICE).
 Training-data terms are recorded in [LICENSES/](LICENSES/).
 NGN is developed with AI assistance.
