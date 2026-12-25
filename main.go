@@ -42,8 +42,8 @@ func run(args []string, input io.Reader, output, errorOutput io.Writer) int {
 	showBuildInfo := flags.Bool("build-info", false, "Print build identity as JSON and exit")
 	showVersion := flags.Bool("version", false, "Print the engine version and exit")
 	allowResignation := flags.Bool("allow-resignation", false, "Allow engine to resign in hopeless positions")
-	evalBackend := flags.String("eval-backend", defaultBackend, "Evaluator backend (hce in the default build)")
-	evalFile := flags.String("eval-file", defaultModel, "External evaluator files are unsupported")
+	evalBackend := flags.String("eval-backend", defaultBackend, "Only hce is accepted; choose the evaluator with the UCI options UseNNUE and EvalFile")
+	evalFile := flags.String("eval-file", defaultModel, "Only <empty> is accepted; load a network with the UCI option EvalFile")
 	ownBook := flags.Bool("own-book", defaultBook, "Use the engine's opening book")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -56,7 +56,11 @@ func run(args []string, input io.Reader, output, errorOutput io.Writer) int {
 		return 2
 	}
 	if *showBuildInfo {
-		if err := json.NewEncoder(output).Encode(currentBuildInfo()); err != nil {
+		info, err := currentBuildInfo()
+		if err == nil {
+			err = json.NewEncoder(output).Encode(info)
+		}
+		if err != nil {
 			fmt.Fprintf(errorOutput, "ngn: build info: %v\n", err)
 			return 2
 		}

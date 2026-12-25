@@ -8,25 +8,25 @@ func TestLMRFractionalArithmetic(t *testing.T) {
 	lmrFractionalTable[12][20] = 3*lmrPly + 600
 	// Rounding the base first would give four, then the old history term
 	// would be zero. Keeping both fractional contributions gives three.
-	if got := quietLMRFractionalReduction(12, 20, true, true, 1000, false, false, false); got != 3 {
+	if got := quietLMRFractionalReduction(12, 20, true, true, 1000, false, false, 0); got != 3 {
 		t.Fatalf("round only after history: got %d want 3", got)
 	}
 	for _, tc := range []struct {
-		name                           string
-		pv, improving, tt, killer, cut bool
-		score, want                    int
+		name                      string
+		pv, improving, tt, killer bool
+		extra, score, want        int
 	}{
-		{"base", true, true, false, false, false, 0, 4},
-		{"non PV", false, true, false, false, false, 0, 5},
-		{"not improving", true, false, false, false, false, 0, 5},
-		{"cut", true, true, false, false, true, 0, 5},
-		{"TT PV", true, true, true, false, false, 0, 3},
-		{"killer", true, true, false, true, false, 0, 3},
-		{"positive cap", true, true, false, false, false, 100000, 2},
-		{"negative cap", true, true, false, false, false, -100000, 6},
+		{"base", true, true, false, false, 0, 0, 4},
+		{"non PV", false, true, false, false, 0, 0, 5},
+		{"not improving", true, false, false, false, 0, 0, 5},
+		{"extra ply", true, true, false, false, 1, 0, 5},
+		{"TT PV", true, true, true, false, 0, 0, 3},
+		{"killer", true, true, false, true, 0, 0, 3},
+		{"positive cap", true, true, false, false, 0, 100000, 2},
+		{"negative cap", true, true, false, false, 0, -100000, 6},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := quietLMRFractionalReduction(12, 20, tc.pv, tc.improving, tc.score, tc.tt, tc.killer, tc.cut); got != tc.want {
+			if got := quietLMRFractionalReduction(12, 20, tc.pv, tc.improving, tc.score, tc.tt, tc.killer, tc.extra); got != tc.want {
 				t.Fatalf("got %d want %d", got, tc.want)
 			}
 		})
@@ -52,14 +52,14 @@ func TestLMRFractionalCombinedHistory(t *testing.T) {
 		if score != tc.want {
 			t.Fatalf("combined score %d want %d", score, tc.want)
 		}
-		if r := quietLMRFractionalReduction(12, 20, true, true, score, false, false, false); r != 3 && tc.want >= 1000 {
+		if r := quietLMRFractionalReduction(12, 20, true, true, score, false, false, 0); r != 3 && tc.want >= 1000 {
 			t.Fatalf("combined history not applied: score=%d reduction=%d", score, r)
 		}
 	}
 	// Reversing only the follow-up entry crosses the final rounding boundary.
-	before := quietLMRFractionalReduction(12, 20, true, true, h.GetHistoryScore(move, prev, prev2), false, false, false)
+	before := quietLMRFractionalReduction(12, 20, true, true, h.GetHistoryScore(move, prev, prev2), false, false, 0)
 	h.followupHistory[WhiteKnight][F3][WhitePawn][E4] = -500
-	after := quietLMRFractionalReduction(12, 20, true, true, h.GetHistoryScore(move, prev, prev2), false, false, false)
+	after := quietLMRFractionalReduction(12, 20, true, true, h.GetHistoryScore(move, prev, prev2), false, false, 0)
 	if before != 3 || after != 4 {
 		t.Fatalf("follow-up influence: before=%d after=%d", before, after)
 	}
@@ -74,8 +74,8 @@ func TestLMRFractionalBoundsAndTunables(t *testing.T) {
 	setTunableParam("LMRBase", "0")
 	for depth := 3; depth <= 70; depth++ {
 		for _, score := range []int{-100000, 0, 100000} {
-			for _, cut := range []bool{false, true} {
-				r := quietLMRFractionalReduction(depth, 70, false, false, score, true, true, cut)
+			for _, extra := range []int{0, 3} {
+				r := quietLMRFractionalReduction(depth, 70, false, false, score, true, true, extra)
 				if r < 0 || r > depth-2 {
 					t.Fatalf("depth=%d score=%d reduction=%d", depth, score, r)
 				}
@@ -85,6 +85,7 @@ func TestLMRFractionalBoundsAndTunables(t *testing.T) {
 }
 
 func TestLMRFractionalSearch(t *testing.T) {
+	useV1Search(t)
 	old := T1104_LMR_FRACTIONAL
 	defer func() { T1104_LMR_FRACTIONAL = old }()
 	found := false

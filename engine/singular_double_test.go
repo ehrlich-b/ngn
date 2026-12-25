@@ -22,6 +22,7 @@ func TestSingularDouble(t *testing.T) {
 }
 
 func TestSingularDoubleSearch(t *testing.T) {
+	useV1Search(t)
 	old := T1104_SINGULAR_DOUBLE
 	defer func() { T1104_SINGULAR_DOUBLE = old }()
 	search := func(option int) *SearchInfo {

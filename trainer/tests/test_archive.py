@@ -71,15 +71,41 @@ class ArchiveTests(unittest.TestCase):
 
     def test_padding_is_ignored_and_hash_excludes_labels(self):
         original = encode_record(parse_fen("4k3/8/8/8/8/8/3P4/4K3 w - - 0 1"), 91)
-        records = np.repeat(np.asarray([archive_fixture(original)], dtype=ARCHIVE_DTYPE), 3)
+        records = np.repeat(np.asarray([archive_fixture(original)], dtype=ARCHIVE_DTYPE), 4)
         records[1]["score"], records[1]["result"] = -1200, 2
         records[2]["pieces"][1] |= 0xF0  # unused high nibble after the third piece
         records[2]["pieces"][2:] = 0xFF
         records[2]["reserved"] = 0xFF
+        records[3]["reserved"] = np.frombuffer(b"BTQ", dtype=np.uint8)
         hashed = board_hash(records, 17)
         self.assertTrue(np.all(hashed == hashed[0]))
         decoded = canonical_records(records)
-        np.testing.assert_array_equal(decoded["pieces"][0], decoded["pieces"][2])
+        self.assertEqual(decoded[2:].tobytes(), decoded[0].tobytes() * 2)
+
+    def test_binpack_board_holdout_applies_only_to_new_rows(self):
+        from trainer.train import parse_training_args
+
+        original = encode_record(parse_fen("4k3/8/8/8/8/8/3P4/4K3 w - - 0 1"), 91)
+        records = np.repeat(np.asarray([archive_fixture(original)], dtype=ARCHIVE_DTYPE), 2)
+        self.assertTrue(np.all((board_hash(records, 17) & 1) == 0))
+        records["reserved"][1, 0] = 1  # Streamer marks the new-source copy.
+
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            legacy, new, ledger = root / "legacy.binpack", root / "new.binpack", root / "conflicts.bin"
+            for path in (legacy, new, ledger):
+                path.touch()
+            with patch("trainer.train.require_validated_binpacks"):
+                _, _, source = parse_training_args([
+                    "--data-format", "binpack", "--data", str(legacy), str(new), "--out", work,
+                    "--binpack-legacy", f"{legacy}={'0' * 64}", "--binpack-conflicts", str(ledger),
+                    "--binpack-new", str(new), "--archive-split-seed", "17", "--archive-holdout-modulus", "2",
+                ])
+            with patch.object(source, "raw_batches", return_value=(block for block in (records,))):
+                batches = list(source.training_rows(1, repeat=False))
+
+        self.assertEqual(len(batches), 1)
+        np.testing.assert_array_equal(batches[0], records[:1])
 
     def test_rejects_bad_piece_result_missing_king_and_metadata(self):
         original = encode_record(parse_fen("4k3/8/8/8/8/8/3P4/4K3 w - - 0 1"), 91)
@@ -94,6 +120,28 @@ class ArchiveTests(unittest.TestCase):
             bad["pieces"][0, 0] = (bad["pieces"][0, 0] & 0xF0) | code
             with self.assertRaises(ValueError):
                 canonical_records(bad)
+
+    def test_packed_word_boundaries_and_legacy_popcount(self):
+        rows = []
+        expected = []
+        for count in (2, 15, 16, 17, 31, 32):
+            squares = np.asarray([*range(count - 1), 63], dtype=np.uint8)
+            pieces = np.asarray([5, *([0, 10] * 15)[:count - 2], 11], dtype=np.uint8)
+            original = encode_record(Position(squares, pieces, 0), score=-count, result=2)
+            record = archive_fixture(original)
+            if count % 2:
+                record["pieces"][count // 2] |= 0xD0  # A king in padding is ignored.
+            record["pieces"][(count + 1) // 2:] = 0xFF
+            rows.append(record)
+            expected.append(bytes(original)[:27] + b"\0" * 5)
+        fixture = np.asarray(rows, dtype=ARCHIVE_DTYPE)
+        self.assertEqual(canonical_records(fixture).tobytes(), b"".join(expected))
+        with patch("trainer.archive._BITWISE_COUNT", None):
+            self.assertEqual(canonical_records(fixture).tobytes(), b"".join(expected))
+
+        fixture[-1]["pieces"][-1] = 0xDD  # Duplicate an occupied black king in word two.
+        with self.assertRaisesRegex(ValueError, "exactly one king"):
+            canonical_records(fixture)
 
     def test_split_counts_global_duplicate_exclusion_seed_and_tails(self):
         source = random_records(256, np.random.default_rng(731))
@@ -140,17 +188,18 @@ class ArchiveTests(unittest.TestCase):
                        "--archive-holdout-modulus", "4", "--archive-split-seed", "992",
                        "--out", str(output), "--hidden", "16", "--buckets", "8", "--epochs", "1",
                        "--batch", "19", "--block-records", "31", "--device", "cpu", "--threads", "2",
-                       "--precision", "fp32", "--keep-best-only"]
+                       "--precision", "fp32", "--keep-best-only", "--feeder-workers", "2"]
             trained = subprocess.run(command, capture_output=True, text=True, timeout=60)
             self.assertEqual(trained.returncode, 0, trained.stderr)
             config = json.loads((output / "config.json").read_text())
+            self.assertEqual(config["feeder_workers"], 2)
             split = config["archive_split"]
             self.assertEqual(split["raw_records"], 96)
             self.assertEqual(split["training_records"] + split["holdout_records"], 96)
             history = json.loads((output / "history.json").read_text())
             self.assertEqual(history[0]["positions"], split["training_records"])
             self.assertTrue(np.isfinite(history[0]["validation_loss"]))
-            resume = command + ["--resume", str(output / "best.pt")]
+            resume = command + ["--resume", str(output / "best.pt"), "--feeder-workers", "0"]
             continued = subprocess.run(resume, capture_output=True, text=True, timeout=60)
             self.assertEqual(continued.returncode, 0, continued.stderr)
             changed = resume.copy()

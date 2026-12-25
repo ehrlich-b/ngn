@@ -5,6 +5,7 @@ import "testing"
 // Uses only the baseline API: without a pawn-context producer/consumer, both
 // positions necessarily receive the same quiet ordering score after learning.
 func TestPawnQuietOrderingConsumesCompletedRoot(t *testing.T) {
+	useV1Search(t)
 	searcher, err := NewSearchEngineWithHash(1)
 	if err != nil {
 		t.Fatal(err)

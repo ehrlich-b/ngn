@@ -292,6 +292,22 @@ func TestNumericalLimits(t *testing.T) {
 
 	for _, depth := range extremeDepths {
 		t.Run(fmt.Sprintf("Depth_%d", depth), func(t *testing.T) {
+			if depth == math.MaxInt32 {
+				// Exercise the extreme depth with a node budget so this
+				// search can finish without reaching its depth limit.
+				searcher, err := NewSearchEngineWithHash(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				const budget = 1024
+				searcher.SetMaxNodes(budget)
+				result := searcher.Search(pos, depth)
+				if result == nil || result.Nodes != budget || !result.Stopped ||
+					result.Depth < 1 || !IsLegalMove(pos, result.BestMove) {
+					t.Fatalf("extreme-depth search did not return a legal move at the node limit: %+v", result)
+				}
+				return
+			}
 			result := Search(pos, depth)
 			if depth > 0 && result == nil {
 				t.Errorf("Search with depth %d returned nil", depth)

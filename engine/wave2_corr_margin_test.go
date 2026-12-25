@@ -154,8 +154,14 @@ func TestWave2CorrMarginSearch(t *testing.T) {
 				if rootEvals != 0 {
 					t.Fatal("evaluated in-check root")
 				}
-			} else if rootEvals != 1 || info.StaticEvalStack[0] != static {
-				t.Fatalf("raw eval calls=%d refined=%d want=%d", rootEvals, info.StaticEvalStack[0], static)
+			} else {
+				wantStack := static
+				if EvalStackRaw != 0 {
+					wantStack = corrected
+				}
+				if rootEvals != 1 || info.StaticEvalStack[0] != wantStack {
+					t.Fatalf("raw eval calls=%d stack=%d want=%d", rootEvals, info.StaticEvalStack[0], wantStack)
+				}
 			}
 			t.Logf("raw=%d corrected=%d refined=%d beta=%d score=%d RFP=%d loops=%d", c.raw, corrected, static, beta, got, info.RFPPrunes, info.MoveLoopNodes)
 		})

@@ -97,7 +97,17 @@ func TestProbcutMoveStackIsLiveBeforeQuiescence(t *testing.T) {
 
 func TestProbcutMoveStackTracksCompletedSiblings(t *testing.T) {
 	const fen = "4k3/p7/8/8/8/8/1K6/R6n w - - 0 1"
+	const beta = 1000
 	pos, info := newProbcutContractStateForFEN(t, fen, 5)
+	rootHash := pos.Hash()
+	// Admit both sibling captures under either SEE rule, without letting
+	// their descendants score high enough to terminate ProbCut early.
+	info.evaluator.staticOracle = func(p *Position) int {
+		if p.Hash() == rootHash {
+			return beta + 200
+		}
+		return 0
+	}
 	before := snapshotPVPosition(pos)
 	stale := adapterLegalMove(t, pos, "b2b3")
 	info.MoveStack[0] = stale
@@ -143,7 +153,7 @@ func TestProbcutMoveStackTracksCompletedSiblings(t *testing.T) {
 		previousProbcutCapture = want
 	}
 
-	got := alphaBetaPV(pos, 5, 0, -201, 1000, false, false, false, info)
+	got := alphaBetaPV(pos, 5, 0, -201, beta, false, false, false, info)
 	if info.Stopped {
 		t.Fatalf("completed ProbCut sibling search stopped: score=%d stopped=%v", got, info.Stopped)
 	}
@@ -265,7 +275,11 @@ func TestProbcutRemainsEnabledOutsideExcludedPly(t *testing.T) {
 			}
 
 			got := alphaBetaPV(pos, 5, test.ply, -201, -200, false, false, false, info)
-			if got != -200 || info.Stopped || !visitedCapture || info.ProbcutPrunes != 1 {
+			want := -200
+			if FailSoft != 0 {
+				want = 0 // The exact child entry is stronger than the outer beta.
+			}
+			if got != want || info.Stopped || !visitedCapture || info.ProbcutPrunes != 1 {
 				t.Fatalf("ProbCut control score=%d stopped=%v capture=%v prunes=%d", got, info.Stopped, visitedCapture, info.ProbcutPrunes)
 			}
 			requireProbcutSearchUnwound(t, pos, before, info, EmptyMove, 0, 0)
@@ -311,4 +325,39 @@ func TestStoppedSingularVerificationSkipsProbcutAndUnwinds(t *testing.T) {
 		t.Fatal("forced stop changed live ancestor search state")
 	}
 	requireProbcutSearchUnwound(t, pos, before, info, ancestor, 2, 2)
+}
+
+func TestAlphaBetaRestoresFullRepetitionStack(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		name := "completed"
+		if stop {
+			name = "stopped"
+		}
+		t.Run(name, func(t *testing.T) {
+			pos, info := newProbcutContractState(t, 2)
+			before := snapshotPVPosition(pos)
+			for i := range info.RepStack {
+				info.RepStack[i] = uint64(i) ^ pos.Hash() ^ (1 << 63)
+			}
+			info.RepStackLen, info.FrameDepth = len(info.RepStack), 2
+			stack := info.RepStack
+
+			if stop {
+				info.evaluator.transitionObserver = func(_ *Position, _ *workerEvaluator) {
+					info.control.RequestStop()
+				}
+			}
+			score := alphaBetaPV(pos, 2, 0, -INFINITY, INFINITY, true, false, false, info)
+			if info.Stopped != stop || (stop && score != stoppedSearchScore) {
+				t.Fatalf("score=%d stopped=%v, want stopped=%v", score, info.Stopped, stop)
+			}
+			if !stop && info.Nodes == 0 {
+				t.Fatal("search did not visit child nodes")
+			}
+			if info.RepStack != stack {
+				t.Fatal("search changed an ancestor hash on a full repetition stack")
+			}
+			requireProbcutSearchUnwound(t, pos, before, info, EmptyMove, len(stack), 2)
+		})
+	}
 }

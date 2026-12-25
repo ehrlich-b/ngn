@@ -15,8 +15,10 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 
 REPO = Path(__file__).resolve().parents[1]
+STRENGTH_INTRO = REPO / 'docs/STRENGTH-INTRO.md'
 CPU_LOCK = Path('/home/ehrli/ngn-data/night-20261007/session138/cpu0-11.lock')
 
 
@@ -82,6 +84,11 @@ def validate(value, schema, where='$'):
 
 def validate_row(row):
     validate(row, read(REPO / 'experiments/ledger.schema.json'))
+    if row['version'] == 2:
+        recipe = row.get('recipe')
+        if (not isinstance(recipe, dict) or row.get('time_control') != recipe.get('time_control') or
+                identity(recipe) != row['job_hash'] or row['job_id'] != recipe.get('id')):
+            raise ValueError('ledger recipe/time_control mismatch')
     if (sum(row['pair_counts']) != row['pairs'] or sum(row['wdl']) != row['games'] or
             row['games'] != 2 * row['pairs'] + row['orphan_games']):
         raise ValueError('ledger pair/game accounting mismatch')
@@ -104,9 +111,9 @@ def rows(path):
 
 
 def strength(ledger, output):
-    """Render only ledger fields; never read jobs, clocks, binaries or Git."""
+    """Render the published guidance followed by the supplied match ledger."""
     entries = rows(ledger)
-    lines = ['# Strength', '', 'Generated from the strength ledger. Relative match results only;',
+    lines = ['## Match ledger', '', 'Generated from the strength ledger. Relative match results only;',
              'no absolute rating or automatic adoption is implied.', '',
              '| Job | Finished (UTC) | Games | Pairs | Verdict |',
              '| --- | --- | ---: | ---: | --- |']
@@ -122,7 +129,8 @@ def strength(ledger, output):
                 lines.append(f"- {key} {role}: `{row[key][role]}`")
         lines.extend([f"- book_hash: `{row['book_hash']}`", f"- harness_hash: `{row['harness_hash']}`",
                       f"- job_hash: `{row['job_hash']}`"])
-    Path(output).write_text('\n'.join(lines) + '\n')
+    section = ('\n'.join(lines) + '\n').encode('utf-8')
+    Path(output).write_bytes(STRENGTH_INTRO.read_bytes() + b'\n' + section)
 
 
 def decimal_text(text, field):
@@ -140,10 +148,19 @@ def load_job(path, repo):
     # These supported limits also bound its 400-ply watchdog intermediates on
     # signed 32-bit hosts, and the UCI clock bank and timeout on all hosts.
     tc = job.get('time_control') if isinstance(job, dict) else None
-    if not isinstance(tc, str) or not re.fullmatch(r'[0-9]+(\.[0-9]+)?(\+[0-9]+(\.[0-9]+)?)?', tc):
+    if not isinstance(tc, str) or not re.fullmatch(r'([0-9]+/)?[0-9]+(\.[0-9]+)?(\+[0-9]+(\.[0-9]+)?)?', tc):
         raise ValueError('time_control: expected decimal SECONDS or SECONDS+INC; '
-                         'base [0.001,86400], increment [0,3600], no whitespace')
-    base, _, increment = tc.partition('+')
+                         'or MOVES/SECONDS; base [0.001,86400], increment [0,3600], no whitespace')
+    clock = tc
+    moves = 0
+    if '/' in clock:
+        period, clock = clock.split('/')
+        period = period.lstrip('0')
+        # Bound length before int conversion, including adversarial JSON strings.
+        if not period or len(period) > 4 or int(period) > 1000 or '+' in clock:
+            raise ValueError('time_control: repeating MOVES must be in [1,1000], no increment')
+        moves = int(period)
+    base, _, increment = clock.partition('+')
     decimal_text(base, 'time_control base')
     decimal_text(increment, 'time_control increment')
     if not Decimal('0.001') <= Decimal(base) <= Decimal('86400'):
@@ -151,7 +168,14 @@ def load_job(path, repo):
                          '(0.001 seconds) and at most 86400 seconds')
     if increment and not Decimal('0') <= Decimal(increment) <= Decimal('3600'):
         raise ValueError('time_control increment must be in [0,3600] seconds')
+    # FEN openings may start just before renewal: reserve the partial period.
+    if moves and (1 + (200 + moves - 1) // moves) * int(float(base) * 1000) > 2147483647:
+        raise ValueError('time_control: repeating bank overflows signed 32-bit milliseconds')
     validate(job, read(REPO / 'experiments/match-queue/job.schema.json'))
+    if moves and job.get('kind', 'strength') != 'aa-control' and not job.get('control_jobs'):
+        raise ValueError('repeating strength job requires control_jobs')
+    if job.get('kind') == 'aa-control' and (job['base'] != job['candidate'] or job['min_games'] != job['max_games']):
+        raise ValueError('A/A control requires identical engines and fixed game count')
     if job['bounds']['elo0'] >= job['bounds']['elo1']:
         raise ValueError('elo0 must be below elo1')
     if (job['min_games'] > job['max_games'] or job['max_games'] % 2 or job['min_games'] % 2):
@@ -196,12 +220,16 @@ def cpu_lock(path):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def summarize(text, returncode):
+def summarize(text, returncode, *, repeating=False):
     result = dict(games=0, pairs=0, orphan_games=0, pair_counts=[0] * 5,
                   wdl=[0] * 3, verdict='ERROR', faults=[])
     if returncode:
         result['faults'].append(f'harness exit {returncode}')
-    if re.search(r'WATCHDOG|panic:|fatal error:|search-error|engine-error|no-move|illegal-move|failed UCI|info string error|WARNING: skipping', text):
+    fault_pattern = (r'WATCHDOG|panic:|fatal error:|search-error|engine-error|no-move|'
+                     r'illegal-move|failed UCI|info string error|WARNING: skipping')
+    if repeating:
+        fault_pattern += r'|clock-error|PANIC RECOVERED|NGN ENGINE PANIC'
+    if re.search(fault_pattern, text):
         result['faults'].append('harness/engine fault')
     flags = re.search(r'Flag-outs \(lost on time\): new (\d+), base (\d+)', text)
     if flags and any(map(int, flags.groups())):
@@ -236,40 +264,102 @@ def execute(job, args, lock_stream):
     # An interrupted job requires inspection; never replay potentially live games.
     directory.mkdir()
     argv = command(job, args.repo, args.sprt, args.cpus)
-    row = dict(version=1, job_id=job['id'], job_hash=identity(job), started_utc=utc(),
+    repeating = '/' in job['time_control']
+    provenance = dict(version=1)
+    if repeating:
+        argv += ['-pgn', str(directory / 'games.pgn'), '-clocktrace', str(directory / 'clock.jsonl.gz')]
+        provenance = dict(version=2, time_control=job['time_control'], recipe=job)
+    row = dict(provenance, job_id=job['id'], job_hash=identity(job), started_utc=utc(),
                source_hash={r: job[r]['source_hash'] for r in ('base', 'candidate')},
                binary_hash={r: sha(args.repo / job[r]['binary']) for r in ('base', 'candidate')},
                net_hash={r: job[r]['net']['sha256'] for r in ('base', 'candidate')},
                book_hash=job['book']['sha256'], harness_hash=sha(args.sprt), argv=argv,
                log=str(directory / 'sprt.log'))
     (directory / 'started.json').write_text(json.dumps(row, indent=2) + '\n')
-    with (directory / 'sprt.log').open('x') as log:
-        # The harness inherits the flock FD: it retains CPU ownership if the
-        # controller is killed before systemd finishes stopping the process group.
-        child = subprocess.Popen(argv, cwd=args.repo, env=clean_env(), stdout=log,
-                                 stderr=subprocess.STDOUT, pass_fds=(lock_stream.fileno(),),
-                                 start_new_session=True)
-        try:
-            rc = child.wait()
-        except BaseException:
-            # Stop the harness and its engines together, also outside systemd.
+    interrupted = None
+    rc = -1
+    try:
+        with (directory / 'sprt.log').open('x') as log:
+            # Keep CPU ownership and terminate the entire engine process group.
+            child = subprocess.Popen(argv, cwd=args.repo, env=clean_env(), stdout=log,
+                                     stderr=subprocess.STDOUT, pass_fds=(lock_stream.fileno(),),
+                                     start_new_session=True)
             try:
-                os.killpg(child.pid, signal.SIGTERM)
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-            except ProcessLookupError:
-                child.wait()
+                rc = child.wait()
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                except ProcessLookupError:
+                    child.wait()
+                raise
+    except BaseException as exc:
+        if not repeating:
             raise
-    row.update(summarize((directory / 'sprt.log').read_text(), rc), finished_utc=utc())
+        interrupted = exc
+    row.update(summarize((directory / 'sprt.log').read_text(), rc, repeating=repeating),
+               finished_utc=utc())
+    if interrupted is not None:
+        row['verdict'] = 'ERROR'
+        row['faults'].append('interrupted: ' + type(interrupted).__name__)
     validate_row(row)
     with args.ledger.open('a') as ledger:
         ledger.write(json.dumps(row, sort_keys=True, allow_nan=False) + '\n')
         ledger.flush()
         os.fsync(ledger.fileno())
     print(json.dumps(row), flush=True)
+    if interrupted is not None:
+        raise interrupted
     return row
+
+
+def require_repeating_control(job, completed, harness_hash, repo):
+    """A matching, clean, fixed >=200-game A/A is mandatory for strength jobs.
+
+    Controls may be split into fixed paired batches for restartability. The
+    confidence check uses the aggregate paired scores, not individual batches.
+    """
+    if '/' not in job['time_control'] or job.get('kind') == 'aa-control':
+        return
+    if __package__:
+        from .audit_repeating import audit_batch, check_crash_log, paired_score_interval
+    else:
+        from audit_repeating import audit_batch, check_crash_log, paired_score_interval
+
+    controls = job.get('control_jobs', [])
+    if not controls or len(set(controls)) != len(controls):
+        raise ValueError('repeating control IDs must be nonempty and unique')
+    binary = repo / job['base']['binary']
+    binary_hash = sha(binary)
+    check_crash_log(binary)
+    bins = [0] * 5
+    games = 0
+    seen_openings = set()
+    for key in controls:
+        row = completed.get(key, {})
+        recipe = row.get('recipe', {})
+        if (row.get('verdict', 'ERROR') == 'ERROR' or row.get('faults') or
+                row.get('orphan_games') or row.get('harness_hash') != harness_hash or
+                recipe.get('kind') != 'aa-control' or
+                recipe.get('base') != recipe.get('candidate') or
+                row.get('time_control') != job['time_control'] or
+                row.get('games') != recipe.get('min_games') or
+                row.get('games') != recipe.get('max_games') or
+                recipe.get('base') != job['base'] or
+                row.get('binary_hash', {}) != dict(base=binary_hash, candidate=binary_hash)):
+            raise ValueError('missing, failed or mismatched repeating A/A control: ' + key)
+        try:
+            audit_batch(row, seen_openings)
+        except (OSError, EOFError, ValueError, zlib.error) as exc:
+            raise ValueError(f'repeating A/A control {key} failed audit: {exc}') from exc
+        games += row['games']
+        bins = [a + b for a, b in zip(bins, row['pair_counts'])]
+    low, high = paired_score_interval(bins)
+    if games < 200 or sum(bins) < 100 or not low <= .5 <= high:
+        raise ValueError('repeating A/A control incomplete or 95% paired interval excludes zero')
 
 
 def scan(args):
@@ -282,7 +372,11 @@ def scan(args):
             if job['id'] in completed:
                 if completed[job['id']]['job_hash'] != identity(job):
                     raise ValueError('completed job changed; use a new ID')
+                if '/' in job['time_control'] and completed[job['id']]['verdict'] == 'ERROR':
+                    raise ValueError('completed job has ERROR; inspect and use a new ID')
                 continue
+            if '/' in job['time_control']:
+                require_repeating_control(job, completed, sha(args.sprt), args.repo)
             row = execute(job, args, lock_stream)
             completed[job['id']] = row
             strength(args.ledger, args.strength)

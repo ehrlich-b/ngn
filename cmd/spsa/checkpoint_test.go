@@ -30,7 +30,7 @@ func testRecipe(params []*pvar, iters, pairs, openings, report int, seed int64) 
 	r := campaignRecipe{EngineSHA: strings.Repeat("1", 64), TunerSHA: strings.Repeat("2", 64),
 		OpeningsSHA: strings.Repeat("3", 64), Openings: openings, GoVersion: "test", GOOS: "linux", GOARCH: "amd64",
 		GOMAXPROCS: 1, RNG: "math/rand.NewSource/Int63-count-v1", Seed: seed, Iterations: iters,
-		Pairs: pairs, TimeMs: 10000, IncMs: 100, MaxMoves: 200, REnd: .05, AFrac: .1, Report: report}
+		Pairs: pairs, TimeMs: 10000, IncMs: 100, MaxMoves: defaultMaxMoves, REnd: .05, AFrac: .1, Report: report}
 	for _, p := range params {
 		r.Params = append(r.Params, parameterRecipe{p.name, defaultOf(p.name), p.min, p.max, p.cEnd, p.cAmp, p.aGain})
 	}
@@ -90,18 +90,18 @@ func TestCampaignResumeTrajectory(t *testing.T) {
 					t.Fatal(err)
 				}
 				params = testParams(iters)
-				saved, restoredRNG, restoredSource, err := loadCheckpoint(path, params, r)
-				if err != nil || saved != split {
-					t.Fatalf("load: iter=%d err=%v", saved, err)
+				saved, err := loadCheckpoint(path, params, r)
+				if err != nil || saved.iter != split {
+					t.Fatalf("load: iter=%d err=%v", saved.iter, err)
 				}
-				rng, source = restoredRNG, restoredSource
-				if err := runCampaign(params, saved+1, iters, .1*iters, rng, report, pairs, openings, objective(&resumedTrace), onReport); err != nil {
+				rng, source = saved.rng, saved.source
+				if err := runCampaign(params, saved.iter+1, iters, .1*iters, rng, report, pairs, openings, objective(&resumedTrace), onReport); err != nil {
 					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(fullTrace, resumedTrace) || !reflect.DeepEqual(fullTheta, resumedTheta) || !reflect.DeepEqual(continuous, params) || fullSource.draws != source.draws {
 					t.Fatal("interrupted campaign differs in draws, inputs or theta")
 				}
-				if _, _, _, err := loadCheckpoint(path, testParams(iters), r); err != nil {
+				if _, err := loadCheckpoint(path, testParams(iters), r); err != nil {
 					t.Fatalf("complete history: %v", err)
 				}
 				if openings == 1<<30+1 && source.draws <= uint64(iters*pairs*(len(params)+1)) {
@@ -154,6 +154,81 @@ func checkpointFixture(t *testing.T) (checkpoint, campaignRecipe) {
 	return cp, r
 }
 
+func TestCheckpointResumesV2Prefix(t *testing.T) {
+	old, recipe := checkpointFixture(t)
+	old.Version = legacyCheckpointVersion
+	old.Recipe.TunerSHA = strings.Repeat("a", 64)
+	old.Theta["NullMoveR"] -= .25
+	row := func(cp checkpoint) []byte {
+		b, err := json.Marshal(cp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(b, '\n')
+	}
+	prefix := row(old)
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	if err := os.WriteFile(path, prefix, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	params := testParams(recipe.Iterations)
+	saved, err := loadCheckpoint(path, params, recipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.iter != old.Iter || saved.source.draws != old.RNGDraws || saved.legacyTunerSHA != old.Recipe.TunerSHA {
+		t.Fatalf("wrong legacy resume state: %+v", saved)
+	}
+	for _, p := range params {
+		if p.theta != old.Theta[p.name] {
+			t.Fatalf("%s: theta=%v, want %v", p.name, p.theta, old.Theta[p.name])
+		}
+	}
+	end := saved.iter + recipe.Report
+	if err := runCampaign(params, saved.iter+1, end, recipe.AFrac*float64(recipe.Iterations), saved.rng,
+		recipe.Report, recipe.Pairs, recipe.Openings,
+		func(_, _ [][]int, _ []int) []float64 { return make([]float64, recipe.Pairs) },
+		func(iter int) error { return writeCheckpoint(path, iter, params, 50, recipe, saved.source.draws) }); err != nil {
+		t.Fatal(err)
+	}
+	history, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRow, ok := strings.CutPrefix(string(history), string(prefix))
+	if !ok {
+		t.Fatal("legacy prefix was changed")
+	}
+	var current checkpoint
+	if err := json.Unmarshal([]byte(newRow), &current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Version != checkpointVersion || current.Recipe.TunerSHA != recipe.TunerSHA {
+		t.Fatal("resumed checkpoint did not bind the current tuner")
+	}
+	resumed, err := loadCheckpoint(path, testParams(recipe.Iterations), recipe)
+	if err != nil || resumed.iter != end || resumed.source.draws != saved.source.draws {
+		t.Fatalf("load after migration: iter=%d err=%v", resumed.iter, err)
+	}
+
+	changedCap := recipe
+	changedCap.MaxMoves = 600
+	assertBadHistory(t, prefix, changedCap)
+	wrongEngine := old
+	wrongEngine.Recipe.EngineSHA = strings.Repeat("b", 64)
+	assertBadHistory(t, row(wrongEngine), recipe)
+	missingSHA := old
+	missingSHA.Recipe.TunerSHA = ""
+	assertBadHistory(t, row(missingSHA), recipe)
+	mixed := current
+	mixed.Version = legacyCheckpointVersion
+	assertBadHistory(t, append(append([]byte{}, prefix...), row(mixed)...), recipe)
+	modernFirst := old
+	modernFirst.Version, modernFirst.Recipe = checkpointVersion, recipe
+	mixed.Recipe.TunerSHA = old.Recipe.TunerSHA
+	assertBadHistory(t, append(row(modernFirst), row(mixed)...), recipe)
+}
+
 func TestCheckpointRejectsChangedRecipe(t *testing.T) {
 	changes := map[string]func(*campaignRecipe){
 		"engine":         func(r *campaignRecipe) { r.EngineSHA = "changed" },
@@ -196,7 +271,7 @@ func TestCheckpointRejectsChangedRecipe(t *testing.T) {
 			change(&recipe)
 			params := testParams(100)
 			before := testParams(100)
-			if _, _, _, err := loadCheckpoint(path, params, recipe); err == nil {
+			if _, err := loadCheckpoint(path, params, recipe); err == nil {
 				t.Fatal("changed recipe accepted")
 			}
 			if !reflect.DeepEqual(params, before) {
@@ -244,7 +319,7 @@ func TestCheckpointRejectsCorruptHistory(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { assertBadHistory(t, data, recipe) })
 	}
-	if _, _, _, err := loadCheckpoint(filepath.Join(t.TempDir(), "missing"), testParams(100), recipe); err == nil {
+	if _, err := loadCheckpoint(filepath.Join(t.TempDir(), "missing"), testParams(100), recipe); err == nil {
 		t.Fatal("missing history accepted")
 	}
 }
@@ -256,7 +331,7 @@ func assertBadHistory(t *testing.T, data []byte, recipe campaignRecipe) {
 		t.Fatal(err)
 	}
 	params, before := testParams(100), testParams(100)
-	if _, _, _, err := loadCheckpoint(path, params, recipe); err == nil {
+	if _, err := loadCheckpoint(path, params, recipe); err == nil {
 		t.Fatal("bad history accepted")
 	}
 	if !reflect.DeepEqual(params, before) {
@@ -305,33 +380,37 @@ func TestCampaignStopsOnCheckpointFailure(t *testing.T) {
 	}
 }
 
-func TestRecipeBindsEffectiveOpeningOrderAndEngine(t *testing.T) {
+func TestRecipeBindsEffectiveOpeningOrderEngineAndPlyCap(t *testing.T) {
 	enginePath := filepath.Join(t.TempDir(), "engine")
 	if err := os.WriteFile(enginePath, []byte("engine one"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	params := testParams(100)
-	makeR := func(openings [][]string) campaignRecipe {
-		r, err := makeRecipe(enginePath, openings, params, 100, 6, false, 10000, 100, .05, .1, 25, 1, false)
+	makeR := func(openings [][]string, maxMoves int) campaignRecipe {
+		r, err := makeRecipe(enginePath, openings, params, 100, 6, false, 10000, 100, maxMoves, .05, .1, 25, 1, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return r
 	}
-	a := makeR([][]string{{"e2e4"}, {"d2d4"}})
-	b := makeR([][]string{{"d2d4"}, {"e2e4"}})
+	a := makeR([][]string{{"e2e4"}, {"d2d4"}}, defaultMaxMoves)
+	b := makeR([][]string{{"d2d4"}, {"e2e4"}}, defaultMaxMoves)
 	if a.OpeningsSHA == b.OpeningsSHA || a.TunerSHA == "" {
 		t.Fatal("opening order or tuner bytes not bound")
 	}
 	if err := os.WriteFile(enginePath, []byte("engine two"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	c := makeR([][]string{{"e2e4"}, {"d2d4"}})
+	c := makeR([][]string{{"e2e4"}, {"d2d4"}}, defaultMaxMoves)
 	if a.EngineSHA == c.EngineSHA || a.OpeningsSHA != c.OpeningsSHA {
 		t.Fatal("engine bytes not bound independently")
 	}
+	staged := makeR([][]string{{"e2e4"}, {"d2d4"}}, 600)
+	if c.MaxMoves != 200 || staged.MaxMoves != 600 {
+		t.Fatalf("recipe caps: default=%d staged=%d", c.MaxMoves, staged.MaxMoves)
+	}
 	options := []string{"setoption name EvalFile value new.nnue", "setoption name Threads value 1"}
-	d, err := makeRecipe(enginePath, [][]string{{"e2e4"}}, params, 100, 6, false, 10000, 100, .05, .1, 25, 1, false, options...)
+	d, err := makeRecipe(enginePath, [][]string{{"e2e4"}}, params, 100, 6, false, 10000, 100, defaultMaxMoves, .05, .1, 25, 1, false, options...)
 	if err != nil || !reflect.DeepEqual(d.EngineOptions, options) {
 		t.Fatalf("fixed options missing from recipe: %v %v", d.EngineOptions, err)
 	}

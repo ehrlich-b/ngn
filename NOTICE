@@ -1,32 +1,95 @@
 NGN source attribution and modification notices
 
-NGN 0.3.0 contents (2026-10-07)
-The 0.3.0 executable contains NGN code, the NGN-trained embedded network and the
-Go runtime/standard library (BSD-style, LICENSES/Go-LICENSE.txt). It contains no
-Counter, Rodent, Stockfish, PeSTO, Polyglot or Bullet code or data. The board,
-position, hash and cache code that came from Zahak was rewritten from behavior
-contracts in October 2026. Those contracts retained identifiers, interfaces,
-board/move bit layouts, cache packing/replacement policies and SEE material
-values (pawn100, knight320, bishop330, rook525, queen1000). Rewriting the code
-expression did not erase that design lineage. The sections below describe
-earlier versions (<=0.2.0-rc.1) and are kept
-for historical copies. The network was trained by NGN's trainer/ (Python
-standard library, NumPy, PyTorch) on ODbL T80 data; see LICENSES/TRAINING-DATA.txt.
-Its 768-input SCReLU layout, 255/64/400 quantization and material output buckets
-are common published NNUE design choices, popularized by the Bullet and
-Stockfish communities. Search-technique acknowledgements are listed below.
-The NGNN3 development line independently implements mirrored king-context
-piece/square inputs (the published ChessBucketsMirrored convention) and cached
-accumulator refreshes (the published Finny-table idea). The NGNN4 topic uses
-the published four-byte grouped affine layout with the standard AVX2 dot-product
-instruction pattern. These are design acknowledgements, not imported code or
-weights; neither the NGNN4 topic nor a new release is accepted by this notice.
-The 0.3.0 source release contains the engine, the trainer, the NGN tools used
-to generate data and measure strength, and the 0.3.0 records. Earlier research
-tools and notebooks that adapted or probed other engines are not part of it;
-they remain in the history of earlier releases with the notices below.
+NGN 0.6.0 contents
+The 0.6.0 executable contains NGN code, the embedded NGN-trained network
+(SHA-256 a3b04ca8cf9e2724a8f0fbaa202093c0154eb5fa9f10ee4a41faec4743ac3f68),
+its tuned-settings profile, and the Go runtime/standard library (BSD-style,
+LICENSES/Go-LICENSE.txt).
 
-Historical record
+Training data for the 0.6.0 network
+The network was trained from scratch with NGN's trainer. Contains information
+from official-stockfish/master-binpacks (revision
+1e095a758c630bc58d0b6dac4da44fcd38ac89c2) and from Leela Chess Zero training
+data, made available under the Open Database License (ODbL) 1.0
+(LICENSES/ODbL-1.0.txt). Six of the input files are from linrock/test80-2024
+(revision d444ef180d51afc807bfc9436ad3c86a7a04e693). That page states no
+license; NGN treats the files as ODbL because their source is. Sources and
+method: docs/TRAINING-DATA.md and docs/TRAINING-METHOD.md. The conflict filter
+used in the data conversion identifies positions by the network input layout of
+Rodent V1.2 (Naman Thanki and Pawel Koziol).
+
+Syzygy tablebase probing (internal/syzygy) is MIT-licensed code:
+Copyright (c) 2013-2018 Ronald de Man
+Copyright (c) 2015 basil00
+Modifications Copyright (c) 2016-2024 by Jon Dart
+The permission notice is in LICENSES/Syzygy-MIT.txt and must accompany both
+source and binary distributions. No tablebase files are distributed with NGN.
+
+The network's design is the Stockfish developers', inputs and layers both
+(Stockfish is GPL-3.0-or-later, LICENSES/Stockfish-GPL.txt). The pawn pairs
+are Stockfish's PP_3Wide feature set. The 50,416 threat inputs are Stockfish's
+FullThreats set of 59,808, without the rows that cannot occur and the second
+row of each pair that always occurs together. The layers after the inputs are
+those of Stockfish 17's network: the two halves of each side's units multiplied
+in pairs, 16 outputs used both squared and clipped with the last one skipping to
+the end, a layer of 32, and eight sets of layers and piece-square outputs chosen
+by the number of pieces. NGN's differ in size (768 units a side), quantization
+and weights. The code that computes all this, in engine/ and trainer/, is NGN's
+own, and the weights were trained by NGN. The 16-bucket mirrored king map
+follows a layout common to current engines.
+
+The source also ships trainer/kb_maps/recipe-v2.json, the king-bucket table that
+0.5.0's network used and 0.6.0's does not. It is the kingBucketTable constant
+from Rodent V by Naman Thanki and Pawel Koziol (GPL-3.0,
+LICENSES/Rodent-V-GPL.txt), credited in the 0.5.0 section below.
+
+The search uses published techniques, with credit to the developers of
+Stockfish, Reckless, PlentyChess, Viridithas, Integral, Hobbes, pawnocchio and
+Crownd, and to those in the search-technique acknowledgements below. The history
+rules in engine/v2_history_feedback.go (off by default) follow Stockfish 17's
+search.cpp and use its constants, as does the default of V2_ContHistPruneMul.
+The sections that follow describe earlier releases, not 0.6.0.
+
+NGN 0.5.0 contents (2026-12-02)
+The executable contains NGN engine/inference code, the NGN-trained embedded
+NGNN3 H1280 network and Go's runtime/standard library (LICENSES/Go-LICENSE.txt).
+The network has 8 mirrored king-context buckets of 768 piece-square inputs,
+1280 hidden units per perspective, SCReLU and 8 material output buckets.
+SHA-256: c9983a6a48ca2300c0518d6a2891b0bc24cad85251c4d5f1e36eb0f42ba6cb4d.
+Every build embeds this network and the release parameter profile from
+engine/candidate_assets/. The release binaries were built with
+-tags=ngn_candidate, which in this source only changes the recorded build
+setting. UseNNUE=false selects NGN's classical core.
+The default search is new in 0.5.0; SearchV2=0 selects the previous search.
+Its staged move ordering, history and correction-history tables, late-move
+reductions, null-move pruning, ProbCut and singular extensions are well-known
+techniques from the computer-chess community, written in NGN's own code.
+The public source also supplies trainer/, owned test fixtures and default.pgo.
+The trainer uses Python, NumPy and PyTorch; those libraries are not redistributed
+or linked into the engine. Published king-bucket, mirrored-input, SCReLU and
+accumulator-cache techniques acknowledge the Stockfish/Bullet communities;
+these are design credits, not imported implementation or trained weights.
+King-bucket table: the network's king-bucket layout,
+trainer/kb_maps/recipe-v2.json, is the kingBucketTable constant from Rodent V
+by Naman Thanki and Pawel Koziol (nnue.go lines 68-77, unchanged through b9c04be,
+https://github.com/nescitus/Rodent-V/tree/4b0e7880da112edd9dcbbe58120c5e1e80a1fb90). Rodent V is licensed
+under the GNU GPL version 3; retained text in LICENSES/Rodent-V-GPL.txt.
+The table is constant data read by NGN's own code; every network weight was
+trained by NGN's trainer.
+T76 and T60/T70 positions and third-party search labels are allowed training
+inputs; the ODbL data lineage and alteration method are in
+LICENSES/TRAINING-DATA.txt and docs/TRAINING-METHOD.md. The network was
+trained by NGN's trainer from a fresh initialization for 60 epochs, and its
+final export is the embedded network above. Corpus content pins are documented
+there; historical corpus build inputs are not shipped. No other engine's
+NNUE network is distributed.
+Zahak-derived board, position, hash and cache implementations were replaced in
+October 2026; interface/bit-layout lineage and historical notices remain.
+The dated sections below describe earlier versions and development stages,
+including removed Rodent, Counter, Stockfish, PeSTO, Polyglot and Bullet material.
+Historical diagnostic experiments and obsolete adapters are outside this release.
+
+Historical record (all following stage descriptions are dated history)
 This notice records origins of code and tooling present in NGN 0.2.0-rc.1.
 It remains applicable to historical copies even after components are removed.
 The NGN source and model grant is GPL-3.0-only. That grant does not replace
@@ -202,7 +265,8 @@ pawn-validation model and archived source evidence from Rodent V, by Naman
 Thanki and Pawel Koziol, under GPLv3. Its SOURCE-LICENSE-GPL-3.0, origin receipts
 and added directory NOTICE apply. It is an independent diagnostic executable,
 not imported by NGN's main dependency closure or used in the evaluation hot path.
-Its source/evidence is preserved with attribution rather than hidden.
+Its source/evidence remains in historical development records with attribution;
+it is not included in the 0.4.0 or 0.5.0 source archives.
 
 Current-tree modification dated 2026-10-05: external Polyglot book support,
 canonical random constants and dependent tests/fixtures are removed. The
@@ -218,3 +282,16 @@ finds the committed magic multipliers using an NGN-authored PRNG and fixed seed
 0x4e474e4d41474943. Every relevant blocker subset is verified against NGN's
 coordinate rays. No Counter multiplier is used. The historical Counter
 attribution remains applicable to earlier derived copies.
+
+Development repository only
+---------------------------
+These files are in the development repository but not in the public release source.
+engine/sf17_*.go is adapted from the Stockfish developers' code (GPL-3.0-or-later,
+LICENSES/Stockfish-GPL.txt). It builds only with the ngn_diag_sfnet tag and is not in
+release executables.
+engine/nets/ holds four earlier NGN networks. A build without the ngn_candidate tag
+embeds ngn-h768-b8ba4c8d.nnue. LICENSES/TRAINING-DATA.txt describes the training data
+of the networks released as 0.3.0, 0.4.0 and 0.5.0.
+Cached accumulator refreshes follow the published Finny-table idea, and the mirrored
+king-context inputs follow the published ChessBucketsMirrored convention. These are
+design acknowledgements, not imported code or weights.

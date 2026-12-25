@@ -87,7 +87,7 @@ func TestUCIPreparedSessionStopSurvivesUntilSearchEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	params := SearchParams{Depth: 1}
-	session, accepted := uci.beginSearchSession(time.Now(), params)
+	session, accepted := uci.beginSearchSession(time.Now(), params, false)
 	if !accepted {
 		t.Fatal("first search session was rejected")
 	}
@@ -117,11 +117,10 @@ func TestUCIPreparedSessionStopSurvivesUntilSearchEntry(t *testing.T) {
 		t.Fatalf("prepared stop state=%d active=%p, want stopping/%p", stoppingState, stoppingActive, session)
 	}
 
-	// A duplicate go must be rejected without clearing the stop already attached
-	// to the published session.
-	uci.handleGo([]string{"depth", "1"}, io.Discard)
-	if !uci.searcher.StopRequested() {
-		t.Fatal("rejected duplicate go cleared the active session stop")
+	// Admitting a second session must be refused without clearing the stop
+	// already attached to the published one. (handleGo first waits for it.)
+	if _, accepted := uci.beginSearchSession(time.Now(), params, false); accepted || !uci.searcher.StopRequested() {
+		t.Fatal("a second session was admitted or cleared the active session stop")
 	}
 
 	var output bytes.Buffer
@@ -271,6 +270,16 @@ func waitUCIChannel(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
+func waitUCIPanicCompletion(t *testing.T, session *uciSearchSession) {
+	t.Helper()
+	// Panic recovery syncs the crash log before the session closes done.
+	select {
+	case <-session.done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("timed out waiting for panic recovery completion")
+	}
+}
+
 // newUCISetupGate makes negative-path failures release a blocked coordinator.
 // newLifecycleTestUCI's later cleanup then joins it before the test exits.
 func newUCISetupGate(t *testing.T) (<-chan struct{}, func(), func()) {
@@ -331,20 +340,16 @@ func TestUCIGoReceiptClockIncludesCancellableSetup(t *testing.T) {
 		t.Fatalf("allocated movetime=%v, want existing 100ms minus 50ms overhead", got)
 	}
 
-	// Setup consumes the budget. Advancing the fake clock beyond the existing
-	// hard limit must select the already-established legal fallback without
-	// entering search or allocating the lazy TT.
+	// Setup consumes the budget. With a choice of moves, an expired clock
+	// still gets a searched move, at depth 1.
 	clock.Advance(60 * time.Millisecond)
 	releaseSetup()
 	waitUCIChannel(t, session.done, "setup-expired completion")
-	if uci.searcher.tt != nil {
-		t.Fatal("setup-expired search entered receiver setup and allocated a TT")
+	if !session.expired || !strings.Contains(output.String(), "info depth 1 ") || strings.Contains(output.String(), "info depth 2 ") {
+		t.Fatalf("setup expiry did not search exactly depth 1:\n%s", output.String())
 	}
 	if n := strings.Count(output.String(), "bestmove "); n != 1 {
-		t.Fatalf("setup expiry produced %d bestmoves, want one legal fallback:\n%s", n, output.String())
-	}
-	if want := "bestmove " + session.fallback.ToString(); !strings.Contains(output.String(), want) {
-		t.Fatalf("setup expiry omitted legal fallback %q:\n%s", want, output.String())
+		t.Fatalf("setup expiry produced %d bestmoves, want one:\n%s", n, output.String())
 	}
 }
 
@@ -387,7 +392,7 @@ func TestUCIExplicitStopDuringSetupPublishesOneFallback(t *testing.T) {
 	}
 }
 
-func TestUCIReplacementJoinsBeforeRootMutationAndSuppressesStaleOutput(t *testing.T) {
+func TestUCIReplacementJoinsBeforeRootMutationAfterBestMove(t *testing.T) {
 	clock := &uciFakeClock{now: time.Date(2026, 9, 6, 12, 2, 0, 0, time.UTC)}
 	uci := newLifecycleTestUCI(t, clock)
 	oldFEN := GenerateFEN(uci.position)
@@ -422,8 +427,8 @@ func TestUCIReplacementJoinsBeforeRootMutationAndSuppressesStaleOutput(t *testin
 	}
 	releaseSetup()
 	waitUCIChannel(t, replaced, "position replacement join")
-	if strings.Contains(staleOutput.String(), "bestmove ") {
-		t.Fatalf("replacement published a stale bestmove:\n%s", staleOutput.String())
+	if strings.Count(staleOutput.String(), "bestmove ") != 1 {
+		t.Fatalf("replaced search did not answer its go once:\n%s", staleOutput.String())
 	}
 	if got := GenerateFEN(uci.position); got == oldFEN {
 		t.Fatal("position command did not apply after joining the old session")
@@ -449,7 +454,7 @@ func TestUCISearchSetupPanicReportsErrorAndLegalFallback(t *testing.T) {
 		t.Fatal("missing prepared session")
 	}
 	releaseSetup()
-	waitUCIChannel(t, session.done, "panic recovery completion")
+	waitUCIPanicCompletion(t, session)
 	got := output.String()
 	if !strings.Contains(got, "info string error search session failed: injected setup failure") {
 		t.Fatalf("panic recovery omitted error evidence:\n%s", got)
@@ -640,13 +645,13 @@ func TestUCIIsReadyDuringSetupDoesNotJoinOrMutateSession(t *testing.T) {
 
 func TestUCIStaleSessionStopCannotCancelNewSearch(t *testing.T) {
 	uci := NewUCIEngine()
-	first, accepted := uci.beginSearchSession(time.Now(), SearchParams{Depth: 1})
+	first, accepted := uci.beginSearchSession(time.Now(), SearchParams{Depth: 1}, false)
 	if !accepted {
 		t.Fatal("first session rejected")
 	}
 	uci.finishSearchSession(first)
 
-	second, accepted := uci.beginSearchSession(time.Now(), SearchParams{Depth: 1})
+	second, accepted := uci.beginSearchSession(time.Now(), SearchParams{Depth: 1}, false)
 	if !accepted {
 		t.Fatal("second session rejected")
 	}
@@ -705,7 +710,7 @@ func TestUCIPostPublicationDebugPanicCompletesWithFallback(t *testing.T) {
 		t.Fatal("debug output ran before legal fallback establishment")
 	}
 	output.unblock()
-	waitUCIChannel(t, session.done, "post-publication panic completion")
+	waitUCIPanicCompletion(t, session)
 	got := output.buf.String()
 	if !strings.Contains(got, "info string error search session failed: injected pre-search output failure") {
 		t.Fatalf("post-publication panic omitted error evidence:\n%s", got)
@@ -756,7 +761,7 @@ func TestUCIMoveOverheadUpdateJoinsPreparedSession(t *testing.T) {
 	if got := uci.timeManager.moveOverhead; got != 325*time.Millisecond {
 		t.Fatalf("configured move overhead=%v, want 325ms", got)
 	}
-	if n := strings.Count(searchOutput.String(), "bestmove "); n != 0 {
-		t.Fatalf("reconfiguration emitted %d stale bestmoves:\n%s", n, searchOutput.String())
+	if n := strings.Count(searchOutput.String(), "bestmove "); n != 1 {
+		t.Fatalf("reconfiguration emitted %d bestmoves, want one:\n%s", n, searchOutput.String())
 	}
 }

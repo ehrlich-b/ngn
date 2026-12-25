@@ -9,6 +9,7 @@ import "testing"
 // nothing). A no-op feature produces IDENTICAL node counts whether toggled on or
 // off; once wired, the counts differ. (See SearchToggles.IID.)
 func TestIIDIsWired(t *testing.T) {
+	useV1Search(t)
 	// IID (PV node, no TT move, depth>=4) only fires in a particular regime, and a
 	// search-behavior change can shift any single position out of it — the T4c minor
 	// correction-history term did exactly that to the prior r1bqkb1r/... FEN, and the
@@ -78,6 +79,7 @@ func TestIIDIsWired(t *testing.T) {
 // verification runs for real and extensions fire. A regression of either bug
 // drops SingularExtensions back to 0.
 func TestSingularExtensionsFire(t *testing.T) {
+	useV1Search(t)
 	fen := "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1" // Kiwipete
 
 	search := func(singular bool) *SearchInfo {
@@ -132,27 +134,27 @@ func TestImprovingReferenceIsWritten(t *testing.T) {
 	// (b) an unknown (in-check) reference must NOT read as improving.
 	var probe SearchInfo
 	probe.StaticEvalStack[0] = unknownStaticEval
-	if improvingVsPrevTurn(&probe, 2, -5000) {
+	if improvingVsPrevTurn(&probe.StaticEvalStack, 2, -5000) {
 		t.Fatal("a ply-2 node improved against the unknown sentinel: the sentinel is being compared as a value")
 	}
 	// ...and the same at ply 3, whose reference is slot 1.
 	probe.StaticEvalStack[1] = unknownStaticEval
-	if improvingVsPrevTurn(&probe, 3, -5000) {
+	if improvingVsPrevTurn(&probe.StaticEvalStack, 3, -5000) {
 		t.Fatal("a ply-3 node improved against the unknown sentinel")
 	}
 
 	// (c) a known reference still works in both directions, including the
 	// four-ply fallback when the two-ply reference is unknown.
 	probe.StaticEvalStack[2] = 100
-	if !improvingVsPrevTurn(&probe, 4, 150) {
+	if !improvingVsPrevTurn(&probe.StaticEvalStack, 4, 150) {
 		t.Fatal("150 > 100 should be improving")
 	}
-	if improvingVsPrevTurn(&probe, 4, 50) {
+	if improvingVsPrevTurn(&probe.StaticEvalStack, 4, 50) {
 		t.Fatal("50 > 100 should NOT be improving")
 	}
 	probe.StaticEvalStack[2] = unknownStaticEval
 	probe.StaticEvalStack[0] = 100
-	if !improvingVsPrevTurn(&probe, 4, 150) {
+	if !improvingVsPrevTurn(&probe.StaticEvalStack, 4, 150) {
 		t.Fatal("unknown two-ply reference should fall back to the four-ply reference, not give up")
 	}
 }

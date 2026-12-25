@@ -132,7 +132,7 @@ func residualAssertStorage(t *testing.T, n *NGNN1Network, acc []int32, turn Colo
 	for i, v := range acc {
 		compact[i] = int16(v)
 	}
-	s := ngnn1State{network: n, frames: []ngnn1Frame{{compact: compact}}, pending: []ngnnCompactPending{{valid: true}}}
+	s := ngnn1State{network: n, frames: []ngnn1Frame{{compact: compact}}, pending: []ngnnCompactPending{{validMask: compactBoth}}}
 	if n.compactInput {
 		if got := s.evaluatePosition(0, p, n); got != want {
 			t.Fatalf("compact turn=%v bucket=%d got=%d want=%d", turn, bucket, got, want)
@@ -446,15 +446,18 @@ func TestWave2ResidualEvalUCIIdentity(t *testing.T) {
 	if u.searcher.worker.history.lastMovePlayed != EmptyMove || u.searcher.worker.evaluator.Identity() == a.Identity() {
 		t.Fatal("retained worker identity/history")
 	}
+	active := u.evaluatorConfigSnapshot()
+	out.Reset()
 	raw[len(raw)-1] ^= 1
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 	u.handleCommand("setoption name EvalFile value "+path, &out)
-	if u.searcher.SelectedEvaluatorBackend() != "hce" || u.evaluatorConfigSnapshot().network != nil {
-		t.Fatal("bad residual reload did not fail closed")
+	if u.searcher.SelectedEvaluatorBackend() != "ngnn6" || u.evaluatorConfigSnapshot() != active ||
+		!strings.Contains(out.String(), "CRC mismatch; keeping current evaluator") {
+		t.Fatalf("rejected reload changed the active residual evaluator: %s", &out)
 	}
-	t.Log("EvalFile ngnn6 backend, residual-only reload invalidation, private workers, corrupt reload fail-closed")
+	t.Log("EvalFile ngnn6 backend, residual-only reload invalidation, private workers, corrupt reload retention")
 }
 
 func TestWave2ResidualEvalDefaultH768Zero(t *testing.T) {

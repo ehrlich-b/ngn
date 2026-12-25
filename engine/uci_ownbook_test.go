@@ -117,7 +117,7 @@ func TestUCIOwnBookInvalidValuePreservesState(t *testing.T) {
 	}
 }
 
-func TestUCIOwnBookReplacementJoinsPreparedSearchAndSuppressesOutput(t *testing.T) {
+func TestUCIOwnBookReplacementJoinsPreparedSearchAfterItsBestMove(t *testing.T) {
 	clock := &uciFakeClock{now: time.Date(2026, 9, 6, 15, 0, 0, 0, time.UTC)}
 	uci := newLifecycleTestUCI(t, clock)
 	uci.ConfigureStartupOwnBook(true)
@@ -151,8 +151,8 @@ func TestUCIOwnBookReplacementJoinsPreparedSearchAndSuppressesOutput(t *testing.
 	}
 	releaseSetup()
 	waitUCIChannel(t, setDone, "OwnBook prepared-search replacement")
-	if strings.Contains(staleOutput.String(), "bestmove ") {
-		t.Fatalf("OwnBook replacement published stale prepared bestmove:\n%s", staleOutput.String())
+	if strings.Count(staleOutput.String(), "bestmove ") != 1 {
+		t.Fatalf("OwnBook replacement lost the prepared search's bestmove:\n%s", staleOutput.String())
 	}
 	uci.lifecycleMu.Lock()
 	got := uci.ownBook
@@ -162,7 +162,7 @@ func TestUCIOwnBookReplacementJoinsPreparedSearchAndSuppressesOutput(t *testing.
 	}
 }
 
-func TestUCIOwnBookReplacementJoinsRunningSearchAndSuppressesOutput(t *testing.T) {
+func TestUCIOwnBookReplacementJoinsRunningSearchAfterItsBestMove(t *testing.T) {
 	uci := NewUCIEngine()
 	uci.ConfigureStartupOwnBook(true)
 	t.Cleanup(func() { uci.joinSearch(true) })
@@ -177,8 +177,8 @@ func TestUCIOwnBookReplacementJoinsRunningSearchAndSuppressesOutput(t *testing.T
 	default:
 		t.Fatal("OwnBook replacement returned before running search joined")
 	}
-	if strings.Contains(staleOutput.String(), "bestmove ") {
-		t.Fatalf("OwnBook replacement published stale running bestmove:\n%s", staleOutput.String())
+	if strings.Count(staleOutput.String(), "bestmove ") != 1 {
+		t.Fatalf("OwnBook replacement lost the running search's bestmove:\n%s", staleOutput.String())
 	}
 	sizeAtReturn := staleOutput.Len()
 	time.Sleep(10 * time.Millisecond)

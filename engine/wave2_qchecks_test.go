@@ -330,7 +330,11 @@ func TestWave2QChecksTTIsolation(t *testing.T) {
 	pos := wave2QPosition(t, wave2QFixtures(t)[0].FEN)
 	info := wave2QInfo(pos)
 	info.evaluator.staticOracle = func(*Position) int { return 0 }
-	if got := quiescence(pos, -100, 1000, 0, info); got != 1000 {
+	want := 1000
+	if FailSoft != 0 {
+		want = MATE_VALUE - 1
+	}
+	if got := quiescence(pos, -100, 1000, 0, info); got != want {
 		t.Fatalf("mate cutoff=%d", got)
 	}
 	if _, _, _, _, hit, _ := info.tt.Get(pos.Hash()); hit {

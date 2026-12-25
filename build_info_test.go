@@ -33,9 +33,9 @@ func TestBuildInfoCommand(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &info); err != nil {
 			t.Fatal(err)
 		}
-		want := "ngnn3"
-		if profile == "hce" {
-			want = "hce"
+		want := "hce"
+		if profile == "nnue" {
+			want = embeddedNetBackend(t)
 		}
 		if info.DefaultEvaluator != want || info.EmbeddedModelSHA256 == nil {
 			t.Fatalf("info %+v", info)

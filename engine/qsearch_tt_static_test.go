@@ -100,12 +100,12 @@ func TestQStaticCheckDrawAndStopPrecedeRefinement(t *testing.T) {
 	}
 	position, info = qstaticFixture(t, "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1")
 	info.tt.Set(position.Hash(), EmptyMove, 200, 8, LowerBound, false)
-	before := append([]ttRecord(nil), info.tt.items...)
+	before := append([]ttCluster(nil), info.tt.clusters...)
 	info.control.RequestStop()
 	if got := quiescence(position, -INFINITY, INFINITY, 0, info); got != stoppedSearchScore || !info.Stopped || info.QTTProbes != 0 {
 		t.Fatalf("stop did not precede TT refinement: got=%d stopped=%v probes=%d", got, info.Stopped, info.QTTProbes)
 	}
-	if !reflect.DeepEqual(before, info.tt.items) {
+	if !reflect.DeepEqual(before, info.tt.clusters) {
 		t.Fatal("stopped search changed TT")
 	}
 }

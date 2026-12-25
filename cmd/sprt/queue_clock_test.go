@@ -20,10 +20,13 @@ func TestQueueClockArithmetic(t *testing.T) {
 		"main.go": {"strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)", "tcTimeMs = int(base * 1000)",
 			"strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)", "tcIncMs = int(inc * 1000)"},
 		"../../internal/uci/uci.go": {"whiteMs, blackMs := cfg.TCTimeMs, cfg.TCTimeMs",
-			"*rem -= int(time.Since(moveStart).Milliseconds())", "*rem += cfg.TCIncMs",
+			"now, since := time.Now, time.Since",
+			"charged := int(since(moveStart).Milliseconds())", "clockAfterCharge(*rem, charged)",
+			"*rem = remaining", "if flagged {", "*rem += cfg.TCIncMs",
 			"timeout = time.Duration(myMs)*time.Millisecond + 30*time.Second",
 			"stopAfter = time.Duration(myMs)*time.Millisecond + tcFlagGrace",
 			"const tcFlagGrace = 300 * time.Millisecond"},
+		"../../internal/uci/clock.go": {"remaining = bank - charged", "remaining < -int(tcFlagGrace.Milliseconds())"},
 	} {
 		data, err := os.ReadFile(path)
 		if err != nil {

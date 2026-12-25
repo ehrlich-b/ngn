@@ -32,6 +32,7 @@ func scoreTimeManager(clock *terminationObserverClock, enabled bool) *TimeManage
 }
 
 func TestWave2ScoreTimeTraces(t *testing.T) {
+	setTimeManagementOption(t, "TMCumulativeNodes", 0)
 	data, err := os.ReadFile("../experiments/wave2-1104/score-time/traces.json")
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +183,7 @@ func TestWave2ScoreTimeCompletedCallbackAndSearchReset(t *testing.T) {
 }
 
 func TestWave2ScoreTimeAspirationFailureBeforeCompletion(t *testing.T) {
+	setSearchOptionForTest(t, &NodeCountOnce, 0)
 	saveInit, saveMult := ASP_INIT, ASP_MULT
 	ASP_INIT, ASP_MULT = 1, 110
 	defer func() { ASP_INIT, ASP_MULT = saveInit, saveMult }()

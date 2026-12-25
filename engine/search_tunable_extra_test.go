@@ -3,6 +3,7 @@ package engine
 import "testing"
 
 func TestExtraSearchTunables(t *testing.T) {
+	originalSearchFixOptions(t)
 	if len(TunableSearchParams) < 44 {
 		t.Fatal("missing search parameters")
 	}

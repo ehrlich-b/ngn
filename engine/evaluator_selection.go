@@ -73,19 +73,44 @@ func (e *SearchEngine) SelectHCEEvaluator() error {
 	return nil
 }
 
-// SelectNGNN1Evaluator selects validated NGNN1/2/3/5/6 weights while no search is active.
+// SelectNGNN1Evaluator selects validated owned NNUE weights while no search is active.
 // The network's pointer is part of model identity, so reloading invalidates TT
 // and every worker's evaluation-dependent history even if the path is unchanged.
 func (e *SearchEngine) SelectNGNN1Evaluator(network *NGNN1Network) error {
+	return e.selectNGNN1Evaluator(network, nil)
+}
+
+func (e *SearchEngine) selectNGNN1Evaluator(network *NGNN1Network, threats *pp3wideThreatWeights) error {
 	if !network.valid() {
 		return fmt.Errorf("NGNN1: invalid network")
 	}
 	e.sessionMu.Lock()
 	defer e.sessionMu.Unlock()
-	e.evaluatorModel = evaluatorModel{identity: evaluatorModelIdentity{
+	if file := network.fileThreats(); file != nil {
+		if threats != nil && threats != file {
+			return fmt.Errorf("NGP2: conflicting T50416 tables")
+		}
+		threats = file
+	}
+	model := evaluatorModel{identity: evaluatorModelIdentity{
 		backend:         evaluatorBackendNGNN1,
 		adapterRevision: evaluatorAdapterRevision,
 		network:         network,
+		pp3wideThreats:  threats,
+	}}
+	e.evaluatorModel = model
+	return nil
+}
+
+func (e *SearchEngine) selectSF17Evaluator(network *sf17Network, scale float64, post bool) error {
+	if !sf17Available || network == nil {
+		return fmt.Errorf("SF17: invalid network")
+	}
+	e.sessionMu.Lock()
+	defer e.sessionMu.Unlock()
+	e.evaluatorModel = evaluatorModel{identity: evaluatorModelIdentity{
+		backend: evaluatorBackendSF17, adapterRevision: evaluatorAdapterRevision,
+		sf17: network, sf17Scale: scale, sf17Post: post,
 	}}
 	return nil
 }
@@ -96,8 +121,20 @@ const EvaluatorBackendNGNN2Name = "ngnn2"
 const EvaluatorBackendNGNN3Name = "ngnn3"
 const EvaluatorBackendNGNN5Name = "ngnn5"
 const EvaluatorBackendNGNN6Name = "ngnn6"
+const EvaluatorBackendNGNN7Name = "ngnn7"
+const EvaluatorBackendPairedName = "ngn-paired-v1"
+const EvaluatorBackendNGP2Name = "ngn-paired-v2"
 
 func (n *NGNN1Network) backendName() string {
+	if n.ngp2 != nil {
+		return EvaluatorBackendNGP2Name
+	}
+	if n.paired != nil {
+		return EvaluatorBackendPairedName
+	}
+	if n.version == 7 {
+		return EvaluatorBackendNGNN7Name
+	}
 	if n.version == 5 {
 		return EvaluatorBackendNGNN5Name
 	}
@@ -127,6 +164,9 @@ func evaluatorBackendName(backend evaluatorBackend) string {
 	if backend == evaluatorBackendNGNN1 {
 		return EvaluatorBackendNGNN1Name
 	}
+	if backend == evaluatorBackendSF17 {
+		return "sf17-big"
+	}
 	return fmt.Sprintf("unknown-%d", backend)
 }
 
@@ -154,5 +194,9 @@ func (e *SearchEngine) EvaluateSelected(pos *Position) (score int, backend strin
 	if err != nil {
 		return 0, "", err
 	}
-	return worker.SearchSTM(pos), worker.Identity().backendName(), nil
+	backend = worker.Identity().backendName()
+	if backend == EvaluatorBackendPairedName || backend == EvaluatorBackendNGP2Name {
+		return worker.nnue.evaluatePosition(0, pos, worker.nnue.network), backend, nil
+	}
+	return worker.SearchSTM(pos), backend, nil
 }

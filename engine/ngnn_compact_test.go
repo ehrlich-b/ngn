@@ -3,10 +3,12 @@ package engine
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"math/rand"
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 func TestNGNNCompactLoaderBound(t *testing.T) {
@@ -42,7 +44,7 @@ func TestNGNNCompactLoaderBound(t *testing.T) {
 
 func TestNGNNCompactKernels(t *testing.T) {
 	rng := rand.New(rand.NewSource(2026101006))
-	for _, h := range []int{16, 32, 512, 2048} {
+	for _, h := range []int{16, 32, 48, 512, 768, 784, 1024, 1040, 1536, 1552, 2048} {
 		rows := make([][]int16, 6)
 		for k := range rows {
 			back := make([]int16, h+2)
@@ -56,7 +58,7 @@ func TestNGNNCompactKernels(t *testing.T) {
 			src[i] = int16(rng.Uint32())
 		}
 		for _, alias := range []bool{false, true} {
-			for _, kind := range []string{"add", "sub", "move", "pair", "capture", "castle"} {
+			for _, kind := range []string{"add", "sub", "move", "castle"} {
 				back := make([]int16, 2*h+2)
 				back[0], back[len(back)-1] = 12345, -12345
 				dst := back[1 : len(back)-1]
@@ -73,20 +75,12 @@ func TestNGNNCompactKernels(t *testing.T) {
 						x += int64(rows[0][i])
 					case "sub":
 						x -= int64(rows[0][i])
-					case "move", "pair":
+					case "move":
 						x += -int64(rows[0][i]) + int64(rows[1][i])
-					case "capture":
-						x += -int64(rows[0][i]) - int64(rows[1][i]) + int64(rows[2][i])
 					case "castle":
 						x += -int64(rows[0][i]) - int64(rows[1][i]) + int64(rows[2][i]) + int64(rows[3][i])
 					}
 					want[i] = int16(x)
-					if kind == "pair" {
-						want[h+i] = int16(int64(src[h+i]) - int64(rows[2][i]) + int64(rows[3][i]))
-					}
-					if kind == "capture" {
-						want[h+i] = int16(int64(src[h+i]) - int64(rows[3][i]) - int64(rows[4][i]) + int64(rows[5][i]))
-					}
 				}
 				switch kind {
 				case "add":
@@ -95,10 +89,6 @@ func TestNGNNCompactKernels(t *testing.T) {
 					ngnn16SubRow(dst[:h], rows[0])
 				case "move":
 					ngnn16MoveRows(dst[:h], input[:h], rows[0], rows[1])
-				case "pair":
-					ngnn16MovePair(dst, input, rows[0], rows[1], rows[2], rows[3])
-				case "capture":
-					ngnn16CapturePair(dst, input, rows[0], rows[1], rows[2], rows[3], rows[4], rows[5])
 				case "castle":
 					ngnn16CastleRows(dst[:h], input[:h], rows[0], rows[1], rows[2], rows[3])
 				}
@@ -116,6 +106,62 @@ func TestNGNNCompactKernels(t *testing.T) {
 		}
 		if got := ngnn16OutputSmall(src[:h], src[h:], weights); got != want {
 			t.Fatalf("H%d output=%d want%d", h, got, want)
+		}
+	}
+}
+
+func TestNGNNCompactPairs(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261126))
+	for _, width := range []int{16, 32, 48, 512, 768, 784, 1024, 1040, 1536, 1552, 2048} {
+		for _, inPlace := range []bool{false, true} {
+			for _, capture := range []bool{false, true} {
+				t.Run(fmt.Sprintf("H%d/inPlace=%t/capture=%t", width, inPlace, capture), func(t *testing.T) {
+					// Offset the buffers by one word to exercise unaligned loads and stores.
+					src := make([]int16, 2*width+1)[1:]
+					storage := make([]int16, 2*width+2)
+					storage[0], storage[len(storage)-1] = 12345, -12345
+					dst := storage[1 : len(storage)-1]
+					if inPlace {
+						src = dst
+					}
+					for i := range src {
+						src[i] = int16(rng.Uint32())
+					}
+					original := append([]int16(nil), src...)
+					rows := [6][]int16{}
+					for j := range rows {
+						rows[j] = make([]int16, width+1)[1:]
+						for i := range rows[j] {
+							rows[j][i] = int16(rng.Uint32())
+						}
+					}
+					if capture && ngnn16UseAVX2Pairs && width%32 == 0 {
+						ngnn16CapturePairAVX2(dst, src, rows[0], rows[1], rows[2], rows[3], rows[4], rows[5])
+					} else if capture {
+						ngnn16CapturePair(dst, src, rows[0], rows[1], rows[2], rows[3], rows[4], rows[5])
+					} else if ngnn16UseAVX2Pairs && width%32 == 0 {
+						ngnn16MovePairAVX2(dst, src, rows[0], rows[2], rows[3], rows[5])
+					} else {
+						ngnn16MovePair(dst, src, rows[0], rows[2], rows[3], rows[5])
+					}
+					for i, got := range dst {
+						row, lane := 3*(i/width), i%width
+						want := int(original[i]) - int(rows[row][lane]) + int(rows[row+2][lane])
+						if capture {
+							want -= int(rows[row+1][lane])
+						}
+						if got != int16(want) {
+							t.Fatalf("word %d: got %d, want %d", i, got, int16(want))
+						}
+					}
+					if storage[0] != 12345 || storage[len(storage)-1] != -12345 {
+						t.Fatal("destination guard overwritten")
+					}
+					if !inPlace && !reflect.DeepEqual(src, original) {
+						t.Fatal("disjoint source modified")
+					}
+				})
+			}
 		}
 	}
 }
@@ -160,19 +206,50 @@ func TestNGNNCompactNullGrowth(t *testing.T) {
 }
 
 func TestNGNNCompactOutputExtremes(t *testing.T) {
-	for _, h := range []int{16, 512, 2048} {
-		for _, weight := range []int16{-128, 128} {
-			for _, activation := range []int16{-32768, 0, 255, 32767} {
-				a := make([]int16, 2*h+2)[1 : 2*h+1]
-				w := make([]int16, 2*h+2)[1 : 2*h+1]
-				for i := range a {
-					a[i], w[i] = activation, weight
+	newBuffer := func(words, offset int) []int16 {
+		buf := make([]int16, words+32)
+		start := int(-uintptr(unsafe.Pointer(&buf[0]))&63)/2 + offset
+		return buf[start : start+words]
+	}
+	rng := rand.New(rand.NewSource(20261126))
+	activations := []int16{-32768, -1, 0, 1, 254, 255, 256, 32767}
+	for _, h := range []int{16, 32, 48, 64, 80, 96, 112, 768, 1024, 2032, 2048} {
+		for _, offset := range []int{0, 1} {
+			us, them := newBuffer(h, offset), newBuffer(h, offset)
+			weights := newBuffer(2*h, offset)
+			check := func(sample int) {
+				t.Helper()
+				var want int64
+				for i := range us {
+					x := int64(min(255, max(0, us[i])))
+					y := int64(min(255, max(0, them[i])))
+					want += x*x*int64(weights[i]) + y*y*int64(weights[h+i])
 				}
-				x := int64(min(255, max(0, activation)))
-				want := int64(2*h) * x * x * int64(weight)
-				if got := ngnn16OutputSmall(a[:h], a[h:], w); got != want {
-					t.Fatalf("H%d activation%d weight%d got%d want%d", h, activation, weight, got, want)
+				got := ngnn16OutputSmall(us, them, weights)
+				if got != want {
+					t.Fatalf("H%d offset %d sample %d: output %d, want %d", h, offset, sample, got, want)
 				}
+				t.Logf("output h=%d offset=%d sample=%d sum=%d", h, offset, sample, got)
+			}
+
+			// Uniform saturated inputs force the largest positive and negative
+			// lane sums, including at H2048. Vary each perspective's weights
+			// and the clipping boundaries independently in the other samples.
+			for sample, weight := range []int16{-128, 128} {
+				for i := range us {
+					us[i], them[i] = 32767, 32767
+					weights[i], weights[h+i] = weight, weight
+				}
+				check(sample)
+			}
+			for sample := 2; sample < 18; sample++ {
+				for i := range us {
+					us[i] = activations[rng.Intn(len(activations))]
+					them[i] = activations[rng.Intn(len(activations))]
+					weights[i] = int16(rng.Intn(257) - 128)
+					weights[h+i] = int16(rng.Intn(257) - 128)
+				}
+				check(sample)
 			}
 		}
 	}
@@ -180,40 +257,92 @@ func TestNGNNCompactOutputExtremes(t *testing.T) {
 
 func TestNGNNCompactLazyRandomLines(t *testing.T) {
 	rng := rand.New(rand.NewSource(1104))
-	n := ngnn3TestNetwork(t, 32, false)
-	for game := 0; game < 24; game++ {
-		pos := newUCIStartingPosition()
-		e := ngnn1NewWorker(t, n, pos)
-		type undo struct {
-			move  Move
-			ep    Square
-			tag   PositionState
-			clock uint8
-		}
-		var history []undo
-		for ply := 0; ply < 100; ply++ {
-			moves := GenerateLegalMoves(pos)
-			if len(moves) == 0 {
-				break
+	for _, h := range []int{32, 768, 784, 1024, 1040, 1536, 1552} {
+		t.Run(fmt.Sprintf("H%d", h), func(t *testing.T) {
+			n := ngnn3TestNetwork(t, h, false)
+			if !n.compactInput {
+				t.Fatal("random network did not select compact accumulators")
 			}
-			move := moves[rng.Intn(len(moves))]
-			tr := e.mustPrepareMove(pos, move)
-			ep, tag, clock, _ := pos.MakeMove(move)
-			e.mustPushMadeMove(pos, tr, move, tag, ep, clock)
-			history = append(history, undo{move, ep, tag, clock})
-			if rng.Intn(4) == 0 {
-				ngnn3Assert(t, e, pos)
+			games := 2
+			if h == 32 {
+				games = 24
 			}
-		}
-		for len(history) > 0 {
-			if rng.Intn(3) == 0 {
-				ngnn3Assert(t, e, pos)
+			for game := 0; game < games; game++ {
+				ngnnCompactRandomLine(t, rng, n)
 			}
-			u := history[len(history)-1]
-			history = history[:len(history)-1]
-			e.mustPop()
-			pos.UnMakeMove(u.move, u.tag, u.ep, u.clock)
+		})
+	}
+}
+
+func ngnnCompactRandomLine(t *testing.T, rng *rand.Rand, n *NGNN1Network) {
+	pos := newUCIStartingPosition()
+	e := ngnn1NewWorker(t, n, pos)
+	type undo struct {
+		move  Move
+		ep    Square
+		tag   PositionState
+		clock uint8
+	}
+	var history []undo
+	for ply := 0; ply < 100; ply++ {
+		moves := GenerateLegalMoves(pos)
+		if len(moves) == 0 {
+			break
 		}
-		ngnn3Assert(t, e, pos)
+		move := moves[rng.Intn(len(moves))]
+		tr := e.mustPrepareMove(pos, move)
+		ep, tag, clock, _ := pos.MakeMove(move)
+		e.mustPushMadeMove(pos, tr, move, tag, ep, clock)
+		history = append(history, undo{move, ep, tag, clock})
+		if rng.Intn(4) == 0 {
+			ngnn3Assert(t, e, pos)
+		}
+	}
+	for len(history) > 0 {
+		if rng.Intn(3) == 0 {
+			ngnn3Assert(t, e, pos)
+		}
+		u := history[len(history)-1]
+		history = history[:len(history)-1]
+		e.mustPop()
+		pos.UnMakeMove(u.move, u.tag, u.ep, u.clock)
+	}
+	ngnn3Assert(t, e, pos)
+}
+
+func TestNGNNCompactSkippedPerspective(t *testing.T) {
+	n := ngnn3TestNetwork(t, 64, false)
+	pos, err := ParseFEN("4k3/7p/8/8/8/8/P7/3K4 w - - 0 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := ngnn1NewWorker(t, n, pos)
+	push := func(uci string) {
+		t.Helper()
+		move, err := ParseUCIMove(pos, uci)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := w.mustPrepareMove(pos, move)
+		ep, tag, clock, _ := pos.MakeMove(move)
+		w.mustPushMadeMove(pos, tr, move, tag, ep, clock)
+	}
+	push("a2a3")
+	ancestor := pos.Copy()
+	tr := w.mustPrepareNull(pos)
+	ep := pos.MakeNullMove()
+	w.mustPushMadeNull(pos, tr, ep)
+	push("d1e1")
+	ngnn3Assert(t, w, pos)
+	for _, ply := range []int{1, 2} {
+		if got := w.nnue.pending[ply].validMask; got != 0b10 {
+			t.Fatalf("ply %d validity = %02b, want Black only", ply, got)
+		}
+	}
+	w.mustPop()
+	w.mustPop()
+	ngnn3Assert(t, w, ancestor)
+	if got := w.nnue.pending[1].validMask; got != compactBoth {
+		t.Fatalf("materialized ancestor validity = %02b", got)
 	}
 }

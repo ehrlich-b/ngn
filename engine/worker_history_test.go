@@ -43,6 +43,7 @@ func fillWorkerCorrections(h *workerHistory, value int) {
 }
 
 func TestSearchEngineWorkerHistoryIsolation(t *testing.T) {
+	useV1Search(t)
 	poisoned := NewSearchEngine()
 	cleanAfterPoison := NewSearchEngine()
 	cleanReference := NewSearchEngine()

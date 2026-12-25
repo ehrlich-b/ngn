@@ -8,6 +8,7 @@ package uci
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ehrlich-b/ngn/engine"
+	"github.com/ehrlich-b/ngn/internal/claim"
 )
 
 // StartFEN is the standard chess starting position.
@@ -50,14 +52,33 @@ type GameResult struct {
 type GameConfig struct {
 	NewDepth, BaseDepth, Movetime, Nodes, MaxMoves int
 	TCTimeMs, TCIncMs                              int
+	TCMoves                                        int              // MOVES/SECONDS, zero selects Fischer increment
+	Trace                                          func(ClockTrace) // optional per-search clock audit
 	// MovesOut, if non-nil, receives the full UCI move list from the start
 	// position (opening + played moves) when the game ends, so a caller can
 	// reconstruct/replay the game (e.g. the M1 loss-classification PGN capture).
 	// Opt-in: nil for callers that only need the result.
 	MovesOut *[]string
+	// ClockOut receives clock samples for searches that return a bestmove in
+	// real-clock games. Opening moves consume no time and produce no samples.
+	ClockOut *[]MoveClock
+	// ClockNow supplies measurement timestamps for replay. A nil clock uses
+	// wall time. Search deadlines always use the live clock.
+	ClockNow func() time.Time
 	// Adj configures early game adjudication. The zero value is fully disabled, so
 	// callers that leave it unset play games out exactly as before.
 	Adj AdjConfig
+	// OnMoveTimeout enables a hard stdout deadline and runs before the
+	// existing engine-error outcome. The callback may read Moves until it returns.
+	OnMoveTimeout func(*Engine, MoveTimeout)
+}
+
+// MoveTimeout describes the game when the search timed out. In real-clock
+// games the mover's clock includes the elapsed search time and can be negative.
+type MoveTimeout struct {
+	NewToMove        bool
+	Moves            []string
+	WhiteMS, BlackMS int
 }
 
 // AdjConfig configures early game adjudication (cutechess/fastchess-style), the
@@ -83,6 +104,8 @@ type Engine struct {
 	cmd    *exec.Cmd
 	stdin  *bufio.Writer
 	stdout *bufio.Scanner
+	output *os.File
+	diag   *engineDiagnostics
 	// Moves/Overshoots track movetime-mode compliance for the gauntlet's integrity
 	// guard; Overshoots counts moves that arrived well after the `stop` deadline
 	// (the engine ignored `stop`). Reset per anchor via ResetCounters. Touched only
@@ -143,14 +166,11 @@ func startWithAttempts(path, name string, lowPower bool, options []string, attem
 		} else {
 			cmd = exec.Command(path)
 		}
-		stdin, _ := cmd.StdinPipe()
-		stdout, _ := cmd.StdoutPipe()
-		if err := cmd.Start(); err != nil {
+		e, err := startProcess(cmd)
+		if err != nil {
 			log.Printf("failed to start %s (%s): %v", name, path, err)
 			return nil
 		}
-		e := &Engine{cmd: cmd, stdin: bufio.NewWriter(stdin), stdout: bufio.NewScanner(stdout)}
-		e.stdout.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		Send(e, "uci")
 		if !WaitFor(e, "uciok", 15*time.Second) {
 			log.Printf("%s (%s): no uciok within 15s (attempt %d/%d)", name, path, attempt, attempts)
@@ -170,7 +190,7 @@ func startWithAttempts(path, name string, lowPower bool, options []string, attem
 		// The observed failure was a process answering uci/isready but producing no
 		// bestmove, forfeiting every game as "no-move".
 		Send(e, "position startpos")
-		if mv, err := GetMoveChecked(e, "go movetime 200", 10*time.Second, 1500*time.Millisecond); err != nil || mv == "" {
+		if mv, err := getMoveChecked(e, "go movetime 200", 10*time.Second, 1500*time.Millisecond, nil, nil, false, false); err != nil || mv == "" {
 			log.Printf("%s (%s): warmup search failed: %v (attempt %d/%d)", name, path, err, attempt, attempts)
 			if e.SearchError != "" {
 				Stop(e)
@@ -221,28 +241,56 @@ func WaitFor(e *Engine, expected string, timeout time.Duration) bool {
 // has arrived by then, it sends UCI "stop" to force one — covering opponents that
 // ignore/overshoot their movetime budget — then waits up to timeout for the reply.
 func GetMove(e *Engine, goCmd string, timeout, stopAfter time.Duration) string {
-	move, _ := GetMoveChecked(e, goCmd, timeout, stopAfter)
+	move, _ := getMoveChecked(e, goCmd, timeout, stopAfter, nil, nil, false, false)
 	return move
 }
 
 // GetMoveChecked preserves engine-reported search failures, even if the engine
 // recovers and emits a legal bestmove. Such a search cannot certify a clean game.
 func GetMoveChecked(e *Engine, goCmd string, timeout, stopAfter time.Duration) (string, error) {
+	return getMoveChecked(e, goCmd, timeout, stopAfter, nil, nil, false, true)
+}
+
+var errMoveTimeout = errors.New("engine search ended without bestmove")
+
+func getMoveChecked(e *Engine, goCmd string, timeout, stopAfter time.Duration, clock *MoveClock, now func() time.Time, reportTimeout, enforceDeadline bool) (string, error) {
 	e.LastScoreValid = false
 	if e.SearchError != "" {
 		return "", fmt.Errorf("engine search failed: %s", e.SearchError)
 	}
+	if clock != nil {
+		clock.GoCommand = goCmd
+		clock.InfoTimeMS = -1
+		clock.GoAt = now()
+	}
 	Send(e, goCmd)
 	start := time.Now()
 	deadline := start.Add(timeout)
-	var stopAt time.Time
-	if stopAfter > 0 {
-		stopAt = start.Add(stopAfter)
+	// Keep the SPRT read deadline when the caller can collect a stack dump
+	// and retire the timed-out process. Other bounded searches kill it here.
+	readDeadline := false
+	if reportTimeout && e.output != nil {
+		if err := e.output.SetReadDeadline(deadline); err != nil {
+			log.Printf("cannot set engine stdout deadline: %v", err)
+		} else {
+			readDeadline = true
+			defer e.output.SetReadDeadline(time.Time{})
+		}
 	}
+	stopAt := start.Add(stopAfter)
 	stopSent := false
-	e.LastScoreValid = false
+	if enforceDeadline {
+		// Scan blocks while an engine is silent. Join the stop callback before
+		// returning so it cannot write into the next search.
+		if stopAfter > 0 {
+			defer searchDeadline(stopAfter, func() { Send(e, "stop") })()
+		}
+		if !readDeadline && e.cmd != nil && e.cmd.Process != nil {
+			defer searchDeadline(timeout, func() { _ = e.cmd.Process.Kill() })()
+		}
+	}
 	for time.Now().Before(deadline) {
-		if stopAfter > 0 && !stopSent && time.Now().After(stopAt) {
+		if !enforceDeadline && stopAfter > 0 && !stopSent && time.Now().After(stopAt) {
 			Send(e, "stop")
 			stopSent = true
 		}
@@ -258,8 +306,16 @@ func GetMoveChecked(e *Engine, goCmd string, timeout, stopAfter time.Duration) (
 					e.LastScoreCp = sc
 					e.LastScoreValid = true
 				}
+				if clock != nil {
+					if ms, ok := parseInfoTime(line); ok {
+						clock.InfoTimeMS = ms
+					}
+				}
 			}
 			if strings.HasPrefix(line, "bestmove ") {
+				if clock != nil {
+					clock.BestMoveAt = now()
+				}
 				parts := strings.Fields(line)
 				if len(parts) >= 2 {
 					// Movetime-compliance bookkeeping: a move that arrives well past
@@ -275,10 +331,28 @@ func GetMoveChecked(e *Engine, goCmd string, timeout, stopAfter time.Duration) (
 				}
 			}
 		} else {
+			if errors.Is(e.stdout.Err(), os.ErrDeadlineExceeded) || (enforceDeadline && !time.Now().Before(deadline)) {
+				return "", errMoveTimeout
+			}
 			return "", fmt.Errorf("engine search stdout closed: %v", e.stdout.Err())
 		}
 	}
-	return "", fmt.Errorf("engine search ended without bestmove")
+	return "", errMoveTimeout
+}
+
+// searchDeadline returns a cancellation function that also joins a callback
+// already in flight. The caller owns stdin again after cancellation completes.
+func searchDeadline(after time.Duration, callback func()) func() {
+	done := make(chan struct{})
+	timer := time.AfterFunc(after, func() {
+		defer close(done)
+		callback()
+	})
+	return func() {
+		if !timer.Stop() {
+			<-done
+		}
+	}
 }
 
 // Analyze sends goCmd and returns every stdout line up to and including the
@@ -328,10 +402,11 @@ func Stop(e *Engine) {
 		return
 	}
 	Send(e, "quit")
-	time.Sleep(50 * time.Millisecond)
-	if e.cmd.Process != nil {
-		e.cmd.Process.Kill()
+	select {
+	case <-e.diag.exited:
+	case <-time.After(50 * time.Millisecond):
 	}
+	Kill(e)
 }
 
 // PowerNote describes the core-affinity routing, for display.
@@ -359,6 +434,12 @@ func terminalResult(pos *engine.Position, newIsWhite bool) (GameResult, bool) {
 			return GameResult{Loss, "checkmate"}, true
 		}
 		return GameResult{Draw, "stalemate"}, true
+	}
+	if pos.IsFIDEDrawRule() {
+		return GameResult{Draw, "draw-rule"}, true
+	}
+	if claim.Insufficient(pos) {
+		return GameResult{Draw, "insufficient-material"}, true
 	}
 	return GameResult{}, false
 }
@@ -488,6 +569,27 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 	// Real-clock bank per side (ms), used only when cfg.TCTimeMs > 0. Openings are
 	// free (played above before the clock starts), as in normal play.
 	whiteMs, blackMs := cfg.TCTimeMs, cfg.TCTimeMs
+	// Book moves are free but count toward the period. A FEN starts with one
+	// fresh bank and the phase given by its fullmove number and active color.
+	whiteMoves, blackMoves := 0, 0
+	if cfg.TCMoves > 0 || cfg.Trace != nil {
+		fields := strings.Fields(startPos)
+		fullmove, _ := strconv.Atoi(fields[5])
+		if cfg.TCMoves > 0 && (fullmove < 1 || cfg.TCMoves > 1000 || fullmove > int(^uint(0)>>1)-cfg.MaxMoves) {
+			return GameResult{Draw, "clock-error"}
+		}
+		whiteMoves, blackMoves = fullmove-1, fullmove-1
+		if fields[1] == "b" {
+			whiteMoves++
+		}
+		for i := range openingMoves {
+			if (i%2 == 0) == (fields[1] == "w") {
+				whiteMoves++
+			} else {
+				blackMoves++
+			}
+		}
+	}
 
 	// Position prefix sent to the engines each move: "startpos" for a normal game,
 	// or "fen <FEN>" when the game was seeded from a book FEN.
@@ -496,13 +598,15 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 		posPrefix = "fen " + startPos
 	}
 
+	now, since := time.Now, time.Since
+	if cfg.ClockNow != nil {
+		now = cfg.ClockNow
+		since = func(start time.Time) time.Duration { return now().Sub(start) }
+	}
 	var adj adjState
 	for {
 		if result, terminal := terminalResult(pos, newIsWhite); terminal {
 			return result
-		}
-		if pos.IsFIDEDrawRule() {
-			return GameResult{Draw, "draw-rule"}
 		}
 		if len(moves) >= cfg.MaxMoves {
 			return GameResult{Draw, "max-moves"}
@@ -519,17 +623,26 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 			posCmd += " moves " + strings.Join(moves, " ")
 		}
 		Send(eng, posCmd)
+		completed, rem := &blackMoves, &blackMs
+		if moverWhite {
+			completed, rem = &whiteMoves, &whiteMs
+		}
+		toGo := movesToGo(cfg.TCMoves, *completed)
+		var trace ClockTrace
+		if cfg.Trace != nil {
+			trace = ClockTrace{Side: "black", Move: *completed + 1, MovesToGo: toGo, AllottedMs: cfg.TCTimeMs, WhiteMs: whiteMs, BlackMs: blackMs}
+			if moverWhite {
+				trace.Side = "white"
+			}
+		}
 		var goCmd string
 		var timeout, stopAfter time.Duration
 		if cfg.TCTimeMs > 0 {
 			// Real tournament clock: hand the engine both banks + increment and let
 			// its own time management decide. stopAfter forces a hung/over-spending
 			// engine to yield just past its remaining bank so we can record the flag.
-			myMs := blackMs
-			if pos.Turn() == engine.White {
-				myMs = whiteMs
-			}
-			goCmd = fmt.Sprintf("go wtime %d btime %d winc %d binc %d", whiteMs, blackMs, cfg.TCIncMs, cfg.TCIncMs)
+			myMs := *rem
+			goCmd = clockSearchCommand(whiteMs, blackMs, cfg.TCIncMs, toGo)
 			stopAfter = time.Duration(myMs)*time.Millisecond + tcFlagGrace
 			timeout = time.Duration(myMs)*time.Millisecond + 30*time.Second
 		} else if cfg.Nodes > 0 {
@@ -546,10 +659,28 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 			goCmd = fmt.Sprintf("go depth %d", d)
 			timeout = 180 * time.Second
 		}
-		moveStart := time.Now()
-		mv, searchErr := GetMoveChecked(eng, goCmd, timeout, stopAfter)
+		var sample MoveClock
+		var clock *MoveClock
+		if cfg.ClockOut != nil && cfg.TCTimeMs > 0 {
+			clock = &sample
+		}
+		moveStart := now()
+		mv, searchErr := getMoveChecked(eng, goCmd, timeout, stopAfter, clock, now, cfg.OnMoveTimeout != nil, cfg.TCMoves > 0)
 		if searchErr != nil {
+			elapsedMS := int(since(moveStart).Milliseconds())
+			if cfg.Trace != nil && cfg.TCTimeMs > 0 {
+				trace.ElapsedMs = elapsedMS
+				trace.RemainingMs = *rem - elapsedMS
+				trace.AfterMs, trace.Error = trace.RemainingMs, searchErr.Error()
+				cfg.Trace(trace)
+			}
 			log.Printf("engine-error: %v", searchErr)
+			if searchErr == errMoveTimeout && cfg.OnMoveTimeout != nil {
+				if cfg.TCTimeMs > 0 {
+					*rem -= elapsedMS
+				}
+				cfg.OnMoveTimeout(eng, MoveTimeout{NewToMove: newToMove, Moves: moves, WhiteMS: whiteMs, BlackMS: blackMs})
+			}
 			reason := "engine-error"
 			if eng.SearchError != "" {
 				reason = "search-error"
@@ -562,18 +693,31 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 		if cfg.TCTimeMs > 0 {
 			// Deduct wall time from the mover's bank; an overshoot past the grace is a
 			// flag (loss on time) and ends the game before the move is even applied.
-			rem := &blackMs
-			if pos.Turn() == engine.White {
-				rem = &whiteMs
+			charged := int(since(moveStart).Milliseconds())
+			remaining, flagged := clockAfterCharge(*rem, charged)
+			*rem = remaining
+			trace.ElapsedMs = charged
+			trace.RemainingMs, trace.AfterMs, trace.Flag = *rem, *rem, flagged
+			if clock != nil {
+				clock.Ply = len(moves) + 1
+				clock.White = moverWhite
+				clock.ChargedMS = charged
+				clock.BankAfterChargeMS = *rem
+				clock.TimeForfeit = flagged
+				clock.MovesToGo = toGo
+				*cfg.ClockOut = append(*cfg.ClockOut, sample)
 			}
-			*rem -= int(time.Since(moveStart).Milliseconds())
-			if *rem < -int(tcFlagGrace.Milliseconds()) {
+			if flagged {
+				if cfg.Trace != nil {
+					cfg.Trace(trace)
+				}
 				if newToMove {
 					return GameResult{Loss, "time-forfeit"}
 				}
 				return GameResult{Win, "time-forfeit"}
 			}
 			*rem += cfg.TCIncMs // Fischer increment for the completed move
+			trace.AfterMs = *rem
 		}
 		if mv == "" || mv == "(none)" {
 			// Engine failed to produce a move though legal moves exist: count it
@@ -596,15 +740,26 @@ func PlayGame(newEng, baseEng *Engine, opening []string, newIsWhite bool, cfg Ga
 			}
 			return GameResult{Win, "illegal-move"}
 		}
+		if cfg.TCTimeMs > 0 {
+			(*completed)++
+			if cfg.TCMoves > 0 && *completed%cfg.TCMoves == 0 {
+				*rem += cfg.TCTimeMs
+				trace.RenewalMs = cfg.TCTimeMs
+				if clock != nil {
+					(*cfg.ClockOut)[len(*cfg.ClockOut)-1].RenewalMS = cfg.TCTimeMs
+				}
+			}
+			trace.AfterMs = *rem
+			if cfg.Trace != nil {
+				cfg.Trace(trace)
+			}
+		}
 		moves = append(moves, mv)
 
 		// A move can deliver mate, stalemate, or a FIDE draw exactly on the cap.
 		// These authoritative outcomes also outrank score-based adjudication.
 		if result, terminal := terminalResult(pos, newIsWhite); terminal {
 			return result
-		}
-		if pos.IsFIDEDrawRule() {
-			return GameResult{Draw, "draw-rule"}
 		}
 
 		// Early adjudication (opt-in via cfg.Adj; opening plies feed no score so the

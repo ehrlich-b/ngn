@@ -17,6 +17,9 @@ func TestPGNGamePreservesPairColorResultAndSAN(t *testing.T) {
 		if err := writeGamePGN(&out, game, runConfig{tcTimeMs: 10000, tcIncMs: 100}); err != nil {
 			t.Fatal(err)
 		}
+		if strings.Contains(out.String(), "[OpeningPlies ") {
+			t.Fatalf("unexpected opening ply tag in Fischer PGN: %s", out.String())
+		}
 		want := `[Result "1-0"]`
 		if !white {
 			want = `[Result "0-1"]`

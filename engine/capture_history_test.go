@@ -59,6 +59,7 @@ func TestCaptureHistoryUpdate(t *testing.T) {
 // TestCaptureHistoryPopulatedByRealSearch is the integration check: a capture-rich search
 // must run cleanly and actually fire capture-history updates (proving it is wired in).
 func TestCaptureHistoryPopulatedByRealSearch(t *testing.T) {
+	useV1Search(t)
 	ClearHistoryTable()
 	pos, err := ParseFEN("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1") // Kiwipete
 	if err != nil {

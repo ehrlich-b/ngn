@@ -193,6 +193,7 @@ func TestWave2QCaptureProductionOrderAndRestoration(t *testing.T) {
 }
 
 func TestWave2QCaptureUCIOption(t *testing.T) {
+	t.Setenv("NGN_TUNABLES", "1")
 	wave2QCaptureOption(t, 0)
 	u := NewUCIEngine()
 	var out bytes.Buffer

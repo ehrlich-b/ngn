@@ -15,6 +15,7 @@ func lowPlyOption(t *testing.T, value int) {
 }
 
 func TestLowPlyUCIOption(t *testing.T) {
+	t.Setenv("NGN_TUNABLES", "1")
 	lowPlyOption(t, 0)
 	u := NewUCIEngine()
 	var out bytes.Buffer

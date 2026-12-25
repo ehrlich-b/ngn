@@ -80,9 +80,12 @@ func TestPrivateCacheCompatibilityDump(t *testing.T) {
 				put(int32(c.Consumed()))
 			}
 		}
-		for _, value := range c.items {
-			put(value.hash)
-			put(value.payload)
+		for i := range c.clusters {
+			cluster := &c.clusters[i]
+			for way, key := range &cluster.keys {
+				put(key)
+				put(cluster.payloads[way])
+			}
 		}
 		c.Clear()
 		put(c.age)

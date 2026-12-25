@@ -26,7 +26,7 @@ func lock() (*os.File, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+	if e = tryExecutionLock(f); e != nil {
 		f.Close()
 		return nil, fmt.Errorf("another claim preflight/match owns execution lock: %w", e)
 	}

@@ -29,6 +29,7 @@ func newSearchInfoForTest(tm *TimeManager, rootDepth int) *SearchInfo {
 }
 
 func TestStoppedChildDoesNotStoreParentTT(t *testing.T) {
+	setSearchOptionForTest(t, &NodeCountOnce, 0)
 	ClearStop()
 	ClearHistoryTable()
 	ClearKillerMoves()
@@ -63,6 +64,7 @@ func TestStoppedChildDoesNotStoreParentTT(t *testing.T) {
 // Every clock-check site may be the one that trips, including the parent's own
 // move-loop check after earlier moves were searched; none may store the parent.
 func TestStoppedSearchNeverStoresRootTTAtAnyCheckSite(t *testing.T) {
+	setSearchOptionForTest(t, &NodeCountOnce, 0)
 	pos, err := ParseFEN("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +99,7 @@ func TestStoppedSearchNeverStoresRootTTAtAnyCheckSite(t *testing.T) {
 }
 
 func TestQuiescenceHonorsTimeLimit(t *testing.T) {
+	setSearchOptionForTest(t, &NodeCountOnce, 0)
 	ClearStop()
 	t.Cleanup(ClearStop)
 	defaultSearchEngine, _ = NewSearchEngineWithHash(1)
@@ -138,10 +141,12 @@ func TestAlphaBetaHasNoImplicitFiftyMillionNodeCeiling(t *testing.T) {
 		t.Fatalf("implicit ceiling survived: score=%d want=%d stopped=%v nodes=%d", got, want, info.Stopped, info.Nodes)
 	}
 
-	limited := newSearchInfoForTest(nil, MaximumDepth+1)
+	// At normal depth the position must admit a child to continue. This
+	// exercises the budget with both legacy counting and NodeCountOnce.
+	limited := newSearchInfoForTest(nil, 1)
 	limited.Nodes = 50_000_001
 	limited.maxNodes = limited.Nodes
-	if got := alphaBetaPV(pos, MaximumDepth+1, 0, -INFINITY, INFINITY, true, true, false, limited); got != stoppedSearchScore || !limited.Stopped {
+	if got := alphaBetaPV(pos, 1, 0, -INFINITY, INFINITY, true, true, false, limited); got != stoppedSearchScore || !limited.Stopped || limited.Nodes != limited.maxNodes {
 		t.Fatalf("explicit node limit lost: score=%d stopped=%v", got, limited.Stopped)
 	}
 }

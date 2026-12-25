@@ -87,6 +87,9 @@ func TestWave2NullMarginReduction(t *testing.T) {
 				got := alphaBetaPV(p, tc.depth, 2, 99, 100, false, true, true, info)
 				requireWave2NullRestored(t, p, info, before, prior)
 				evals[2] = 900
+				if EvalStackRaw != 0 {
+					evals[2] = tc.eval + tc.correction
+				}
 				wantCalls := 1
 				if options[0] == 1 && tc.depth >= 8 {
 					wantCalls++
@@ -146,6 +149,7 @@ func TestWave2NullMarginMateWindows(t *testing.T) {
 }
 
 func TestWave2NullMarginOffParentTrace(t *testing.T) {
+	useV1Search(t)
 	originalSearchOptions(t)
 	oldVerify, oldMargin := W2NullVerify, W2NullMargin
 	t.Cleanup(func() { W2NullVerify, W2NullMargin = oldVerify, oldMargin })
@@ -158,10 +162,7 @@ func TestWave2NullMarginOffParentTrace(t *testing.T) {
 	if err := json.Unmarshal(data, &baseline); err != nil || len(baseline) != 4 {
 		t.Fatalf("expected four parent fixtures: %v", err)
 	}
-	net, err := LoadDefaultNet()
-	if err != nil {
-		t.Fatal(err)
-	}
+	net, netSHA256 := wave2NullFixtureNet(t)
 	for _, want := range baseline {
 		e, err := NewSearchEngineWithHash(1)
 		if err != nil {
@@ -179,7 +180,7 @@ func TestWave2NullMarginOffParentTrace(t *testing.T) {
 		for _, m := range e.ExtractPVFromTT(p, info.BestMove, 4) {
 			pv = append(pv, m.ToString())
 		}
-		actual := map[string]interface{}{"fen": want["fen"], "depth": info.Depth, "nodes": info.Nodes, "qnodes": info.QNodes, "score": info.BestScore, "best": info.BestMove.ToString(), "pv": pv, "null_tries": info.NullMoveTries, "null_cutoffs": info.NullMoveCutoffs, "stopped": info.Stopped, "net_sha256": DefaultNetSHA256}
+		actual := map[string]interface{}{"fen": want["fen"], "depth": info.Depth, "nodes": info.Nodes, "qnodes": info.QNodes, "score": info.BestScore, "best": info.BestMove.ToString(), "pv": pv, "null_tries": info.NullMoveTries, "null_cutoffs": info.NullMoveCutoffs, "stopped": info.Stopped, "net_sha256": netSHA256}
 		encoded, err := json.Marshal(actual)
 		if err != nil {
 			t.Fatal(err)

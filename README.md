@@ -86,8 +86,8 @@ Use Go 1.21.2 or newer. These builds target AMD64 CPUs with AVX2 support;
 use `GOAMD64=v1` for a portable AMD64 build. Keep `default.pgo` in the root.
 
 ```sh
-GOAMD64=v3 go build -trimpath -ldflags "-X main.releaseVersion=0.4.0" -o ngn .
-GOOS=windows GOARCH=amd64 GOAMD64=v3 go build -trimpath -ldflags "-X main.releaseVersion=0.4.0" -o ngn.exe .
+GOAMD64=v3 go build -tags=ngn_candidate -trimpath -ldflags "-X main.releaseVersion=0.6.0" -o ngn .
+GOOS=windows GOARCH=amd64 GOAMD64=v3 go build -tags=ngn_candidate -trimpath -ldflags "-X main.releaseVersion=0.6.0" -o ngn.exe .
 go vet ./...
 go test -short ./...
 ./ngn

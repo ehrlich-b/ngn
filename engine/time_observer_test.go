@@ -125,10 +125,10 @@ func TestTerminationObserverDistinguishesNodeAndExternalStops(t *testing.T) {
 		tm.setSearchTerminationObserver(&observer)
 		control := &SearchControl{}
 		info := newInfo(tm, control)
-		if !info.shouldStopForControl() || observer.FirstReason != searchTerminationNodeCap {
+		if !info.shouldStopForControl(true) || observer.FirstReason != searchTerminationNodeCap {
 			t.Fatalf("node observation = %+v", observer)
 		}
-		if !info.shouldStopForControl() || observer.FirstReason != searchTerminationNodeCap {
+		if !info.shouldStopForControl(true) || observer.FirstReason != searchTerminationNodeCap {
 			t.Fatalf("node cap was relabeled external: %+v", observer)
 		}
 	})
@@ -141,7 +141,7 @@ func TestTerminationObserverDistinguishesNodeAndExternalStops(t *testing.T) {
 		tm.setSearchTerminationObserver(&observer)
 		control := &SearchControl{}
 		control.RequestStop()
-		if !newInfo(tm, control).shouldStopForControl() || observer.FirstReason != searchTerminationExternalStop {
+		if !newInfo(tm, control).shouldStopForControl(true) || observer.FirstReason != searchTerminationExternalStop {
 			t.Fatalf("external observation = %+v", observer)
 		}
 	})

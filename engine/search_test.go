@@ -165,6 +165,7 @@ func TestSearchNodeCount(t *testing.T) {
 // least one depth widened more than once — impossible under the old
 // jump-straight-to-INFINITY scheme).
 func TestAspirationProgressiveWidening(t *testing.T) {
+	useV1Search(t)
 	saveInit, saveMult := ASP_INIT, ASP_MULT
 	ASP_INIT, ASP_MULT = 1, 110 // 1cp window, +10% (floored to +1) growth per fail
 	defer func() { ASP_INIT, ASP_MULT = saveInit, saveMult }()

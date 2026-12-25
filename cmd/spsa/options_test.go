@@ -28,6 +28,18 @@ func TestFixedOptionsPreserveOrderAndPaths(t *testing.T) {
 	}
 }
 
+func TestOpeningCapPreservesLegacyBooks(t *testing.T) {
+	openings := [][]string{{uci.StartFEN}, make([]string, 201)}
+	for _, cap := range []int{200, 201, 600} {
+		if err := validateOpeningCap(openings, cap); err != nil {
+			t.Errorf("cap %d rejected 201-ply opening: %v", cap, err)
+		}
+	}
+	if err := validateOpeningCap(openings, 199); err == nil {
+		t.Error("custom cap accepted an over-cap opening")
+	}
+}
+
 func TestTuningGameFaultCannotUpdateTheta(t *testing.T) {
 	for _, reason := range []string{"time-forfeit", "no-move", "illegal-move", "search-error", "illegal-opening", "watchdog"} {
 		if _, err := validGamePoints(uci.GameResult{Res: uci.Win, Reason: reason}); err == nil {
@@ -57,13 +69,13 @@ func TestCheckpointBindsFixedOptions(t *testing.T) {
 	if err := writeCheckpoint(path, checkpoint.Iter, params, 50, recipe, checkpoint.RNGDraws); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := loadCheckpoint(path, testParams(100), recipe); err != nil {
+	if _, err := loadCheckpoint(path, testParams(100), recipe); err != nil {
 		t.Fatal(err)
 	}
 	for _, options := range [][]string{nil, {"setoption name EvalFile value old.nnue", "setoption name Threads value 1"}, {"setoption name Threads value 1", "setoption name EvalFile value final115.nnue"}} {
 		changed := recipe
 		changed.EngineOptions = options
-		if _, _, _, err := loadCheckpoint(path, testParams(100), changed); err == nil {
+		if _, err := loadCheckpoint(path, testParams(100), changed); err == nil {
 			t.Fatalf("resumed with changed options %v", options)
 		}
 	}

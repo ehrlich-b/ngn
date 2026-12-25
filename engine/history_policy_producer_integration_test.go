@@ -3,6 +3,7 @@ package engine
 import "testing"
 
 func TestHistoryLearnsCompletedRootWinner(t *testing.T) {
+	useV1Search(t)
 	searcher, err := NewSearchEngineWithHash(1)
 	if err != nil {
 		t.Fatal(err)

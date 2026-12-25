@@ -1,0 +1,30 @@
+{
+  "default": {"depths": [[1, 20], [2, 60]], "total": 100000},
+  "cases": [
+    {
+      "name": "fewer completed depths with equal counts",
+      "trial": {"depths": [[1, 20]], "total": 100000},
+      "expected": [0, 0]
+    },
+    {
+      "name": "more completed depths with equal counts",
+      "trial": {"depths": [[1, 20], [2, 60], [3, 90]], "total": 100000},
+      "expected": [0, 0]
+    },
+    {
+      "name": "no shared depths",
+      "trial": {"depths": [[3, 90]], "total": 100000},
+      "expected": [0, 0]
+    },
+    {
+      "name": "changed count at a shared depth",
+      "trial": {"depths": [[2, 65], [3, 90]], "total": 100000},
+      "expected": [1, 0]
+    },
+    {
+      "name": "only the final node count changes",
+      "trial": {"depths": [[1, 20], [2, 60]], "total": 99999},
+      "expected": [0, 1]
+    }
+  ]
+}

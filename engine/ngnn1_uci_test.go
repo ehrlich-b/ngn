@@ -55,8 +55,9 @@ func TestNGNN1UCIOptionsAndFailClosed(t *testing.T) {
 	}
 	out.Reset()
 	u.handleCommand("setoption name EvalFile value "+path, &out)
-	if u.searcher.SelectedEvaluatorBackend() != "hce" || u.evaluatorConfigSnapshot().network != nil || !strings.Contains(out.String(), "CRC mismatch; using hce") {
-		t.Fatal("reload kept stale weights: " + out.String())
+	if u.searcher.SelectedEvaluatorBackend() != "ngnn1" || u.evaluatorConfigSnapshot().network != n ||
+		!strings.Contains(out.String(), "CRC mismatch; keeping current evaluator") {
+		t.Fatal("rejected reload changed the active weights: " + out.String())
 	}
 	u.handleCommand("setoption name EvalFile value <empty>", &out)
 	if u.evaluatorConfigSnapshot().file != "" || u.searcher.SelectedEvaluatorBackend() != "hce" {

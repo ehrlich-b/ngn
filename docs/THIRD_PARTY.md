@@ -1,27 +1,100 @@
-Current binary note (NGN 0.3.0, 2026-10-07): this inventory preserves
-attribution for past versions; the table below describes 0.2.0-rc.1, not 0.3.0.
-The 0.3.0 executable contains NGN code, the NGN-trained embedded network
-(`c6c12796…`) and the Go runtime only: no foreign evaluator or network, PeSTO
-tables, Polyglot constants, Zahak-derived files or external book loading. Its
-training data and alteration method are described in
-[LICENSES/TRAINING-DATA.txt](../LICENSES/TRAINING-DATA.txt); the license grant is
-[LICENSE-GRANT.txt](../LICENSE-GRANT.txt). Stockfish subprocess support is
-tooling-only. See the top of NOTICE for the 0.3.0 summary.
+# NGN 0.6.0 binary
 
-# Third-party provenance for release preparation
+| Component | Origin | Terms |
+| --- | --- | --- |
+| Engine code | NGN | GPL-3.0-only ([LICENSE](../LICENSE), [grant](../LICENSE-GRANT.txt)) |
+| Embedded network `a3b04ca8…` | trained from scratch with NGN's `trainer/` | GPL-3.0-only; training data below |
+| Syzygy probing, `internal/syzygy` | Ronald de Man, basil00, Jon Dart | MIT ([LICENSES/Syzygy-MIT.txt](../LICENSES/Syzygy-MIT.txt)) |
+| Go 1.27.3 runtime and standard library | The Go Authors | BSD-style ([LICENSES/Go-LICENSE.txt](../LICENSES/Go-LICENSE.txt)) |
 
-The inventory below records the historical 0.2.0-rc.1 release. Subsequent
-replacement sections record the current recovery candidate; normal builds use
-locked HCE and load no owned neural model. Historical notices are retained.
+The module has no third-party Go dependencies in the executable. Tablebase files
+and opening books are not distributed.
 
-NGN's randomly initialized owned network is distinct from its compatibility
-backends and source dependencies. Selecting owned weights does not remove the
-other backends from the executable or settle the project's source license.
-NGN's original source code and the packaged NGN-owned WDL25-e10 neural network
-are licensed under the GNU General Public License, version 3 only. The complete
-license text is supplied in LICENSE. Existing copyright notices and third-party
-licenses remain applicable to their respective components. See the approved
-[license grant](../LICENSE-GRANT.txt).
+The network's inputs and layers are other people's designs, computed by NGN's own
+code in `engine/` and `trainer/`:
+
+| Design | Origin | What NGN uses |
+| --- | --- | --- |
+| Pawn pairs | the [Stockfish](https://github.com/official-stockfish/Stockfish) developers' `PP_3Wide` feature set (GPL-3.0-or-later) | the 1,488 colored pairs of pawns on the same file or neighboring files, in NGN's own order |
+| Piece threats | the Stockfish developers' `FullThreats` feature set (GPL-3.0-or-later) | 50,416 of its 59,808 rows: without the rows that cannot occur and the second row of each pair that always occurs together |
+| King map | the mirrored king-bucket layouts common to current engines | 16 buckets, `trainer/kb_maps/kb16.json` |
+| Layers after the inputs | Stockfish 17's `nnue_architecture.h` (GPL-3.0-or-later) | pairwise products, 16 outputs squared and clipped with one skipping to the end, 32, 1; eight sets by piece count, each with a piece-square output; 768 units a side |
+
+Credits for the search techniques are in [NOTICE](../NOTICE).
+
+Training data for the embedded network, not distributed with NGN (details in
+[TRAINING-DATA.md](TRAINING-DATA.md), method in
+[TRAINING-METHOD.md](TRAINING-METHOD.md)):
+
+| Data | Origin | Terms |
+| --- | --- | --- |
+| Four files of `official-stockfish/master-binpacks` | Leela Chess Zero and Stockfish data | page tagged `odbl` ([ODbL 1.0](../LICENSES/ODbL-1.0.txt)) |
+| Six files of `linrock/test80-2024` | derived from Leela Chess Zero T80 data | page states no license; Leela's collection is under ODbL 1.0, and NGN treats these files as ODbL because their source is |
+
+The data conversion's conflict filter used the network input layout of Rodent
+V1.2 (Naman Thanki and Pawel Koziol).
+
+The source also ships `trainer/kb_maps/recipe-v2.json`, which 0.6.0's network does
+not use. It is the `kingBucketTable` constant from Rodent V by Naman Thanki and
+Pawel Koziol (GPL-3.0), credited in full below.
+
+Everything below records earlier releases.
+
+# Third-party provenance for NGN 0.5.0 (2026-12-02)
+
+The 2026-12-02 release ships NGN engine/inference code, the NGN-trained embedded
+NGNN3 H1280 network and Go runtime/standard library. The network has 8 mirrored
+king-context buckets × 768 piece-square inputs, H1280 per perspective, SCReLU
+and 8 material output buckets; SHA-256
+`c9983a6a48ca2300c0518d6a2891b0bc24cad85251c4d5f1e36eb0f42ba6cb4d`.
+Every build embeds that network and the release parameter profile from
+`engine/candidate_assets/`; the release binaries were built with
+`-tags=ngn_candidate`, which in this source only changes the recorded build
+setting. `UseNNUE=false` selects NGN's classical core.
+Published king buckets, mirroring, accumulator caches and quantization are
+technique acknowledgements to the Stockfish/Bullet communities, not copied
+implementation or imported weights. The exception is the 0.5.0 network's
+king-bucket table, which comes from Rodent V and is credited below. Source
+similarity has generic chess primitives and shared interface lineage; this is
+no claim that every expression or algorithm was invented by NGN.
+
+The default search is new in 0.5.0; the previous search remains in the source
+and is selected with the UCI option `SearchV2=0`. Staged move ordering, history
+and correction-history tables, late-move reductions, null-move pruning, ProbCut
+and singular extensions are well-known techniques from the computer-chess
+community. NGN implements them in its own code; these are technique
+acknowledgements, not copied implementation.
+
+The source includes `trainer/`, small NGN-owned test fixtures and `default.pgo`.
+NumPy and PyTorch are trainer dependencies, not distributed engine components.
+The Go BSD notice and historical component licenses remain under `LICENSES/`.
+The source/model grant is [GPL-3.0-only](../LICENSE-GRANT.txt). T76 and T60/T70
+training data is separately subject to [ODbL and its data notice](../LICENSES/TRAINING-DATA.txt);
+see [the transformation method and training record](TRAINING-METHOD.md).
+The H1280 network was trained by NGN's trainer from a fresh initialization for
+60 epochs, and its final export is the embedded network. Corpus content pins
+are retained; historical corpus build inputs and checkpoints are not distributed.
+No opponent code, external network, subprocess reference engine, research
+operations or historical diagnostic experiment is in this source archive.
+
+## King-bucket table from Rodent V (new in 0.5.0)
+
+The 0.5.0 network's king-bucket layout, `trainer/kb_maps/recipe-v2.json`, is the
+`kingBucketTable` constant from
+[Rodent V by Naman Thanki and Pawel Koziol](https://github.com/nescitus/Rodent-V/tree/4b0e7880da112edd9dcbbe58120c5e1e80a1fb90),
+`nnue.go` lines 68-77 (the table is unchanged through b9c04be). Rodent V is licensed under the GNU GPL version 3; its
+license text is retained in [LICENSES/Rodent-V-GPL.txt](../LICENSES/Rodent-V-GPL.txt).
+The table assigns each king square to one of the network's 8 input buckets. It
+is a table of constants: NGN's trainer and engine read it with their own code,
+and every weight of the network was trained by NGN's trainer. 0.4.0's H768
+network used NGN's own default map, documented in `trainer/README.md`.
+
+## Historical inventory: 0.2.0-rc.1 and dated replacement stages
+
+The following table and subsequent accounts describe earlier distributions
+and dated development states. They are preserved for attribution, including
+Rodent V by Naman Thanki and Pawel Koziol, Counter by Vadim Chizhov, and the
+Stockfish developers. They do not inventory the contents of 0.5.0.
 
 | Component | Recorded origin | Preserved license evidence |
 | --- | --- | --- |
@@ -54,12 +127,12 @@ retain the approved GPL grant and corresponding source with the binary packages.
 
 This inventory includes direct adaptation, internal reuse, trained weights and separate data/tool dependencies. “Owned” describes the initialization and training of the distributed weights; it does not claim original evaluator source. The private 2026-10-01 audit found that the published source and Windows/Linux packages omitted the names of the Rodent authors, the Counter copyright notice and the Stockfish developers copyright notice. Those omissions are corrected here before any code removal; released artifacts and historical evidence remain unchanged. See `NOTICE` for author and modification notices.
 
-## Private replacement stage, 2026-10-01
+## Historical replacement stage, 2026-10-01
 
 The Rodent V1.1/V1.2 and derived K4 runtime packages/adapters, and their K4
 bridge/label/pack/finalizer/sampler path, have been removed on this task branch
 after adding the notices above. The inventory is retained for historical copies.
-Normal builds now default to HCE and lock evaluator switching. Counter/Stockfish
+At this 2026-10-01 stage, builds defaulted to HCE and locked evaluator switching. Counter/Stockfish
 reference backends still require an explicit research build; this is an HCE
 fallback, not a declaration that every source component is independently written.
 Piece/square/move implementations were independently regenerated from interface
@@ -118,9 +191,9 @@ source/data provenance gates remain open. This is not a claim of legal
 clean-room certification or complete originality.
 Evidence: experiments/2026-10-01-independent-position/report.md.
 
-## Current independent HCE release candidate
+## Historical independent HCE stage, 2026-10-01
 
-The current candidate removes the complete old HCE, PeSTO and legacy tables,
+The 2026-10-01 candidate removed the complete old HCE, PeSTO and legacy tables,
 explicit Counter draw scaling, inherited magic constants and all generic,
 Counter/Stockfish NNUE packages/adapters. Its new classical core has original
 analytic tables and hand-chosen values, with no training corpus or network.
@@ -137,7 +210,7 @@ NNUE package appears in the compiled main dependency closure. This documents
 the identified replacements and test evidence, not blanket legal certification.
 Evidence: experiments/2026-10-01-original-hce-release/report.md.
 
-The final source-package sweep also removed the inactive training/nnue K4/Bullet
+The 2026-10-01 source-package sweep also removed the inactive training/nnue K4/Bullet
 scaffold from the current tree. Historical Bullet MIT attribution is retained.
 No Go runtime source changed after the verified 629bd170 engine stage.
 

@@ -1,3 +1,27 @@
+# NGN 0.6.0 release
+
+0.6.0 embeds the network with SHA-256
+`a3b04ca8cf9e2724a8f0fbaa202093c0154eb5fa9f10ee4a41faec4743ac3f68` and a
+tuned-settings profile. A plain `go build` embeds an older network and drops the
+tuned settings: do not release it.
+
+1. Freeze a clean source commit. Record the network and profile SHA-256.
+2. Build both targets with `scripts/build_candidate.py build --no-vcs` (Go
+   1.27.3, tag `ngn_candidate`, GOAMD64=v3, `--net`, `--profile`), so a git
+   checkout and the source archive give the same bytes. Build each target twice
+   from clean exports and once from the public tree; all must match. (The
+   `manifest` subcommand needs a git revision and so does not apply.)
+3. Commit the network and profile as `engine/candidate_assets/net.nnue` and
+   `profile.txt`. Check that fixed-depth search on the built binaries matches the
+   tested ones, and run the Windows executable natively.
+4. Package LICENSE, LICENSE-GRANT.txt, NOTICE, LICENSES/, docs/THIRD_PARTY.md,
+   docs/TRAINING-DATA.md, docs/TRAINING-METHOD.md and README.txt with each
+   binary. Add the source archive and SHA256SUMS.
+5. Publish the training-method archive with the release: the method document,
+   `conflicts.bin`, `score-map.json`, the license text and checksums. The data
+   itself is not redistributed. See
+   [TRAINING-METHOD.md](TRAINING-METHOD.md).
+
 # NGN 0.3.0 release
 
 0.3.0 embeds the NGN-trained network `engine/nets/ngn-h512-c6c12796.nnue` and

@@ -121,6 +121,7 @@ func TestCorrectionGate(t *testing.T) {
 // search must run cleanly with correction history active and must actually fire updates
 // (proving the table is wired into the search, not a silent no-op).
 func TestCorrectionPopulatedByRealSearch(t *testing.T) {
+	useV1Search(t)
 	ClearHistoryTable()
 	pos, err := ParseFEN("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
 	if err != nil {

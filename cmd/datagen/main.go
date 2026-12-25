@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"syscall"
 
+	"github.com/ehrlich-b/ngn/engine"
 	"github.com/ehrlich-b/ngn/internal/datagen"
 )
 
@@ -58,8 +59,10 @@ func provenance() (datagen.Provenance, error) {
 func run() error {
 	s := datagen.Defaults()
 	var out string
+	showSettings := flag.Bool("settings", false, "print generator settings and effective search options as JSON")
+	audit := flag.Bool("rescore", false, "rescore NGNP1 records from stdin and write JSON lines to stdout")
 	flag.StringVar(&out, "out", "", "new shard file (never overwritten)")
-	flag.StringVar(&s.NetPath, "net", "", "NGNN1/2/3 network file; empty uses HCE")
+	flag.StringVar(&s.NetPath, "net", "", "NGN network file; empty uses HCE")
 	flag.Int64Var(&s.Seed, "seed", s.Seed, "opening RNG seed")
 	flag.Uint64Var(&s.Games, "games", 0, "completed games; 0 runs until SIGTERM/SIGINT")
 	flag.Uint64Var(&s.Nodes, "nodes", s.Nodes, "exact maximum search nodes per move")
@@ -72,6 +75,16 @@ func run() error {
 	}
 	if err := s.Validate(); err != nil {
 		return err
+	}
+	if *showSettings || *audit {
+		if (*showSettings && *audit) || out != "" || s.Games != 0 {
+			return fmt.Errorf("-settings and -rescore are standalone modes without -out or -games")
+		}
+		if *showSettings {
+			return json.NewEncoder(os.Stdout).Encode(settingsReadback(s))
+		}
+		runtime.GOMAXPROCS(1)
+		return rescore(os.Stdin, os.Stdout, s)
 	}
 	if out == "" {
 		return fmt.Errorf("-out is required")
@@ -88,6 +101,19 @@ func run() error {
 		json.NewEncoder(os.Stdout).Encode(meta)
 	}
 	return err
+}
+
+type effectiveSettings struct {
+	Generator datagen.Settings `json:"generator"`
+	Search    map[string]int   `json:"search"`
+}
+
+func settingsReadback(s datagen.Settings) effectiveSettings {
+	values := make(map[string]int, len(engine.TunableSearchParams))
+	for _, option := range engine.TunableSearchParams {
+		values[option.Name] = *option.Ptr
+	}
+	return effectiveSettings{Generator: s, Search: values}
 }
 
 func main() {

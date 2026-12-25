@@ -20,6 +20,9 @@ func TestQuiescenceTerminalPositions(t *testing.T) {
 	} {
 		for _, qDepth := range []int{0, 1, 6} {
 			t.Run(fmt.Sprintf("%s/q%d", tc.name, qDepth), func(t *testing.T) {
+				if tc.name == "stalemate" {
+					setSearchOptionForTest(t, &QNoStalemate, 0)
+				}
 				pos, err := ParseFEN(tc.fen)
 				if err != nil {
 					t.Fatal(err)

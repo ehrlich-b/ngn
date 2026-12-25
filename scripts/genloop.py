@@ -22,6 +22,11 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from .datagen_records import BoardCounter
+else:
+    from datagen_records import BoardCounter
+
 REPO = Path(__file__).resolve().parents[1]
 GIB = 1024 ** 3
 
@@ -323,9 +328,23 @@ def datagen(manifest, args):
     existing = closed_shards(root)  # Never count unclosed crash fragments toward a resume.
     verify(manifest.state.get("artifacts", []))
     verify(manifest.state.get("sidecars", []))
-    if args.positions and records(root) >= args.positions:
-        manifest.finish(artifacts=existing, positions=records(root), stop="target")
+    counter = BoardCounter() if args.distinct_boards else None
+    count_target = records if counter is None else counter.update
+
+    def counts(count):
+        if counter is None:
+            return {"positions": count}
+        return {"positions": counter.records, "distinct_boards": count}
+
+    initial = count_target(root)
+    if args.positions and initial >= args.positions:
+        manifest.finish(artifacts=existing, sidecars=[identity(x["path"] + ".json") for x in existing],
+                        stop="target", **counts(initial))
         return
+    if args.stop_at_epoch and time.time() >= args.stop_at_epoch:
+        raise ValueError("Generation deadline already passed")
+    if args.worker_cpus and not set(args.worker_cpus) <= os.sched_getaffinity(0):
+        raise ValueError("Worker CPUs must be inside the caller's affinity")
     disk = disk_free(manifest.root, args.windows_mount)
     if min(disk.values()) < args.min_free_gib * GIB:
         raise ValueError("Disk guard refused start: " + json.dumps(disk))
@@ -337,14 +356,18 @@ def datagen(manifest, args):
                "-seed", str(args.seed + index * args.workers), "-bin", str(args.binary)]
     if args.net:
         command += ["-net", str(args.net)]
+    if args.worker_cpus:
+        command += ["-cpus", ",".join(map(str, args.worker_cpus))]
     folder = manifest.root / "datagen"
     folder.mkdir(exist_ok=True)
     log = folder / f"driver-{index + 1}.log"
     attempt = {"command": command, "log": str(log), "started": time.time()}
+    if args.stop_at_epoch:
+        attempt["stop_at_epoch"] = args.stop_at_epoch
     manifest.state["attempts"].append(attempt)
     manifest.event(stage="datagen", action="command", **attempt)
     child, reason = None, None
-    started, initial = time.monotonic(), records(root)
+    started = time.monotonic()
     try:
         with log.open("w") as output:
             child = subprocess.Popen(command, cwd=REPO, stdout=output, stderr=subprocess.STDOUT,
@@ -353,34 +376,45 @@ def datagen(manifest, args):
             manifest.save()
             print("datagen: " + shlex.join(command), flush=True)
             while child.poll() is None:
-                count = records(root)
+                if args.stop_at_epoch and time.time() >= args.stop_at_epoch:
+                    reason = "deadline"
+                    break
+                count = count_target(root)
                 elapsed = time.monotonic() - started
                 disk = disk_free(manifest.root, args.windows_mount)
                 reason = stop_reason(count, args.positions, elapsed, args.seconds,
                                      disk, args.min_free_gib * GIB)
-                manifest.state["progress"] = {"positions": count, "seconds": elapsed,
+                if not reason and args.stop_at_epoch and time.time() >= args.stop_at_epoch:
+                    reason = "deadline"
+                manifest.state["progress"] = {**counts(count), "seconds": elapsed,
                                               "rate": (count - initial) / max(elapsed, 0.001), "disk": disk}
                 manifest.save()
                 if reason:
-                    child.send_signal(signal.SIGTERM)
-                    child.wait(timeout=30)
                     break
+                wait_seconds = args.poll_seconds
+                if args.stop_at_epoch:
+                    wait_seconds = min(wait_seconds, max(0, args.stop_at_epoch - time.time()))
                 try:
-                    child.wait(timeout=args.poll_seconds)
+                    child.wait(timeout=wait_seconds)
                 except subprocess.TimeoutExpired:
                     pass
     finally:
-        if child is not None:
-            stop_child(child, driver=True)
-        attempt.pop("pid", None)
-        attempt.update(finished=time.time(), returncode=child.returncode if child is not None else None)
-        manifest.save()
+        try:
+            if child is not None:
+                stop_child(child, driver=True)
+        finally:
+            returncode = child.returncode if child is not None else None
+            if child is None or returncode is not None:
+                attempt.pop("pid", None)
+                attempt.update(finished=time.time(), returncode=returncode)
+                manifest.save()
     items = closed_shards(root)
-    count = records(root)
+    count = count_target(root)
     if child.returncode:
         raise RuntimeError(f"Datagen driver failed; see {log}")
-    status = "complete" if reason == "target" or (reason == "time-limit" and not args.positions) else "interrupted"
-    manifest.finish(status, artifacts=items, positions=count, stop=reason or "driver-exit",
+    reached_target = args.positions and count >= args.positions
+    status = "complete" if reached_target or (reason == "time-limit" and not args.positions) else "interrupted"
+    manifest.finish(status, artifacts=items, stop=reason or "driver-exit", **counts(count),
                     sidecars=[identity(x["path"] + ".json") for x in items])
     if status != "complete":
         raise RuntimeError("Datagen stopped before target: " + str(reason))
@@ -485,8 +519,17 @@ def status(root):
             progress = state.get("progress", {})
             rate = progress.get("rate", 0)
             target = state["config"]["positions"]
-            item.update(rate_positions_per_second=rate, target=target,
-                        eta_seconds=max(0, target - output["positions"]) / rate if target and rate else None,
+            distinct = state["config"].get("distinct_boards", False)
+            if distinct:
+                count = state.get("distinct_boards", progress.get("distinct_boards", 0))
+                if state["status"] == "running":
+                    count = progress.get("distinct_boards", count)
+                item.update(distinct_boards=count, rate_distinct_boards_per_second=rate)
+            else:
+                count = output["positions"]
+                item["rate_positions_per_second"] = rate
+            item.update(target=target,
+                        eta_seconds=max(0, target - count) / rate if target and rate else None,
                         progress_updated=progress.get("seconds"), rate_is_last_saved_sample=True)
         if name == "train":
             history = root / "train/epochs/history.json"
@@ -525,8 +568,12 @@ def parser():
             p.add_argument("--workers", type=int, default=2)
             p.add_argument("--nodes", type=int, default=5000)
             p.add_argument("--net", "-net", type=Path)
-            p.add_argument("--positions", type=int, default=0, help="Target summed records; 0 = timed generation")
+            p.add_argument("--positions", type=int, default=0, help="Target records, or boards with --distinct-boards; 0 = timed generation")
+            p.add_argument("--distinct-boards", action="store_true", help="Count distinct board/stm keys across attempts")
             p.add_argument("--seconds", type=float, default=0, help="Foreground time limit per attempt")
+            p.add_argument("--stop-at-epoch", type=int, default=0, help="Absolute Unix timestamp to send the orderly stop signal")
+            p.add_argument("--worker-cpus", type=lambda value: [int(cpu) for cpu in value.split(",")],
+                           help="Comma-separated list with one CPU per worker, within the caller's affinity")
             p.add_argument("--seed", type=int, default=2026100600)
             p.add_argument("--min-free-gib", type=float, default=6)
             p.add_argument("--windows-mount", default="/mnt/c")
@@ -571,10 +618,19 @@ def main(argv=None):
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
               if key not in ("stage", "generation", "resume", "dry_run")}
     if args.stage == "datagen":
+        # Keep the configuration of old record-count manifests compatible.
+        config.pop("stop_at_epoch")  # Per-attempt reservation, not a data input.
+        for key in ("distinct_boards", "worker_cpus"):
+            if not config[key]:
+                del config[key]
         if (args.workers < 1 or args.workers > 256 or args.nodes < 1 or args.positions < 0 or
-                args.seconds < 0 or not (args.positions or args.seconds) or args.seed < 0 or
-                args.seed > 9223372036854775807 - 256 or args.poll_seconds <= 0 or args.min_free_gib <= 0):
+                args.seconds < 0 or not (args.positions or args.seconds) or args.stop_at_epoch < 0 or
+                args.seed < 0 or args.seed > 9223372036854775807 - 256 or
+                args.poll_seconds <= 0 or args.min_free_gib <= 0 or (args.distinct_boards and not args.positions)):
             raise ValueError("Invalid datagen bounds")
+        if args.worker_cpus and (len(set(args.worker_cpus)) != args.workers or
+                                 len(args.worker_cpus) != args.workers or min(args.worker_cpus) < 0):
+            raise ValueError("Specify one distinct nonnegative CPU per worker")
     if args.stage == "train" and (not 0 < args.holdout < 1 or args.epochs < 1 or
                                  args.threads < 1 or args.batch < 1 or args.lr <= 0):
         raise ValueError("Invalid training bounds")
@@ -593,6 +649,8 @@ def main(argv=None):
             if "=" not in option or any(c in option for c in "\r\n"):
                 raise ValueError("UCI options must be single-line NAME=VALUE")
     if args.dry_run:
+        if args.stage == "datagen" and args.stop_at_epoch:
+            config["stop_at_epoch"] = args.stop_at_epoch
         print(json.dumps({"stage": args.stage, "generation": str(args.generation), "options": config,
                           "steps": {"datagen": ["disk guard", "driver", "SIGTERM on target/time/disk", "closed-shard hashes"],
                                     "train": ["shard holdout", "fit/resume checkpoint", "export NGNN1/NGNN2", "20-position reference/engine parity"],
@@ -604,6 +662,8 @@ def main(argv=None):
     inputs = [REPO / "scripts/genloop.py"]
     if args.stage == "datagen":
         inputs += [REPO / "scripts/datagen_run.sh", args.binary] + ([args.net] if args.net else [])
+        if args.distinct_boards:
+            inputs.append(REPO / "scripts/datagen_records.py")
     elif args.stage == "train":
         inputs += [args.engine, *sorted((REPO / "trainer").glob("*.py"))]
     else:

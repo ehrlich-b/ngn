@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from trainer.feeder import BlockRead
 from trainer.ngnp import RECORD_DTYPE, _BYTE_COUNTS
 from trainer.remote_archive import RemoteArray
 
@@ -21,9 +22,12 @@ ARCHIVE_DTYPE = np.dtype([
     ("reserved", "u1", (3,)),
 ])
 HASH_VERSION = "ngn-board-mix64-v1"
+_BITWISE_COUNT = getattr(np, "bitwise_count", None)
 
 
 def piece_counts(occupancy):
+    if _BITWISE_COUNT is not None:
+        return _BITWISE_COUNT(occupancy)
     work = occupancy.copy()
     counts = np.zeros(len(work), dtype=np.uint8)
     for _ in range(8):
@@ -41,6 +45,19 @@ def _mix(value):
     return value ^ (value >> np.uint64(31))
 
 
+def _occupied_words(records, counts):
+    """Return the two packed piece words with padding nibbles cleared."""
+    packed = np.ascontiguousarray(records["pieces"]).view("<u8").reshape(-1, 2)
+    words = []
+    for word in range(2):
+        bits = np.clip(counts.astype(np.int16) * 4 - word * 64, 0, 64)
+        # Shift by 64 yields zero; select the full-word mask separately.
+        mask = (np.uint64(1) << np.minimum(bits, 63).astype(np.uint64)) - np.uint64(1)
+        mask[bits == 64] = np.iinfo(np.uint64).max
+        words.append(packed[:, word] & mask)
+    return words
+
+
 def board_hash(records, seed):
     """Hash exactly the occupied board, excluding labels and unused padding.
 
@@ -50,51 +67,84 @@ def board_hash(records, seed):
     counts = piece_counts(records["occupancy"])
     if np.any(counts > 32):
         raise ValueError("Archive occupancy exceeds 32 pieces")
-    packed = np.ascontiguousarray(records["pieces"]).view("<u8").reshape(-1, 2)
-    words = []
-    for word in range(2):
-        bits = np.clip(counts.astype(np.int16) * 4 - word * 64, 0, 64)
-        # Shift by 64 yields zero; selecting all bits separately avoids relying
-        # on the platform's behavior for an oversized integer shift.
-        mask = (np.uint64(1) << np.minimum(bits, 63).astype(np.uint64)) - np.uint64(1)
-        mask[bits == 64] = np.iinfo(np.uint64).max
-        words.append(packed[:, word] & mask)
+    words = _occupied_words(records, counts)
     hashed = _mix(records["occupancy"] ^ np.uint64(seed & ((1 << 64) - 1)))
     hashed ^= _mix(words[0] ^ np.uint64(0x9E3779B185EBCA87))
     hashed ^= _mix(words[1] ^ np.uint64(0xC2B2AE3D27D4EB4F))
     return _mix(hashed)
 
 
-def canonical_records(records):
+def canonical_records(records, q_scores=False):
     """Validate occupied pieces/kings and transcode one bounded memory block."""
     records = np.asarray(records, dtype=ARCHIVE_DTYPE).reshape(-1)
-    counts = piece_counts(records["occupancy"])
-    nibble = np.arange(32)[None, :]
-    codes = (records["pieces"][:, nibble[0] // 2] >> ((nibble % 2) * 4)) & 15
-    present = nibble < counts[:, None]
-    valid_code = (codes <= 5) | ((codes >= 8) & (codes <= 13))
-    if (np.any(counts > 32) or np.any(records["result"] > 2)
-            or np.any(~valid_code & present)):
+    # Standard archives allow arbitrary padding. Read the tag only in Q mode.
+    if q_scores:
+        tagged = np.all(records["reserved"] == np.frombuffer(b"BTQ", dtype=np.uint8), axis=1)
+        if not np.all(tagged):
+            raise ValueError("Archive BT4 target tag disagrees with --archive-q-data")
+        if np.any((records["score"] < -32000) | (records["score"] > 32000)):
+            raise ValueError("Invalid BT4 Q archive score")
+    occupancy = records["occupancy"]
+    counts = piece_counts(occupancy)
+    if np.any(counts > 32) or np.any(records["result"] > 2):
         raise ValueError("Invalid archive occupancy, piece, or result")
-    for field, king_code, flip in (("us_king", 5, 0), ("them_king", 13, 56)):
+    words = _occupied_words(records, counts)
+    kings = []
+    colors = []
+    for word in words:
+        # Each nibble is a color bit followed by a three-bit piece type.
+        # Types 6 and 7 both have the next two bits set and are invalid.
+        if np.any(word & (word >> 1) & np.uint64(0x2222222222222222)):
+            raise ValueError("Invalid archive occupancy, piece, or result")
+        difference = word ^ np.uint64(0x5555555555555555)
+        kings.append(~(difference | (difference >> 1) | (difference >> 2))
+                     & np.uint64(0x1111111111111111))
+        colors.append((word >> 3) & np.uint64(0x1111111111111111))
+
+    packed = np.empty((len(records), 2), dtype="<u8")
+    for index, (word, color) in enumerate(zip(words, colors)):
+        # Canonical black codes are two lower. A black nibble is at least
+        # eight, so this word-wide subtraction cannot borrow across pieces.
+        packed[:, index] = word - (color << 1)
+    pieces = packed.view(np.uint8).reshape(-1, 16)
+    for field, flip, code, king_pair in (
+            ("us_king", 0, 5, (kings[0] & ~colors[0], kings[1] & ~colors[1])),
+            ("them_king", 56, 11, (kings[0] & colors[0], kings[1] & colors[1]))):
         stored_square = records[field].astype(np.uint64)
-        if np.any(stored_square >= 64) or np.any(((codes == king_code) & present).sum(axis=1) != 1):
+        if np.any(stored_square >= 64) or np.any(piece_counts(king_pair[0]) + piece_counts(king_pair[1]) != 1):
             raise ValueError("Archive requires exactly one king per side")
-        square = stored_square ^ np.uint64(flip)
-        king_bit = np.uint64(1) << square
-        ordinal = piece_counts(records["occupancy"] & (king_bit - np.uint64(1)))
-        occupied_king = (records["occupancy"] & king_bit) != 0
+        king_bit = np.uint64(1) << (stored_square ^ np.uint64(flip))
+        ordinal = piece_counts(occupancy & (king_bit - np.uint64(1)))
         index = np.minimum(ordinal, 31)
-        if np.any(~occupied_king) or np.any(codes[np.arange(len(records)), index] != king_code):
+        actual = (pieces[np.arange(len(records)), index // 2] >> ((index % 2) * 4)) & 15
+        if np.any((occupancy & king_bit) == 0) or np.any(actual != code):
             raise ValueError("Archive king metadata disagrees with occupied board")
-    normalized = np.where(codes >= 8, codes - 2, codes).astype(np.uint8)
-    normalized[~present] = 0
     output = np.zeros(len(records), dtype=RECORD_DTYPE)
     output["occupancy"] = records["occupancy"]
-    output["pieces"] = normalized[:, 0::2] | (normalized[:, 1::2] << 4)
+    output["pieces"] = pieces
     output["score"] = records["score"]
     output["result"] = records["result"]
+    # The reserved byte marks Q targets in these in-memory batches only.
+    output["reserved"] = q_scores
     return output
+
+
+def _training_indexes(size, selected):
+    keep = np.ones(size, dtype=bool)
+    keep[selected] = False
+    return np.flatnonzero(keep)
+
+
+def _read_archive_block(rows, start, end, selected, training, q_scores):
+    indexes = _training_indexes(end - start, selected) if training else selected.astype(np.intp)
+    # Keep each decoder's temporary arrays small when several workers share
+    # a core's caches. The original block still defines the shuffle boundary.
+    chunk_rows = 65536
+    records = np.empty(len(indexes), dtype=RECORD_DTYPE)
+    for offset in range(0, len(indexes), chunk_rows):
+        chunk = slice(offset, offset + chunk_rows)
+        records[chunk] = canonical_records(rows[start + indexes[chunk]], q_scores)
+    return records
 
 
 class Archive:
@@ -109,15 +159,20 @@ class Archive:
     record), avoiding sparse corpus reads on subsequent validation passes.
     """
 
-    def __init__(self, patterns, block_records=262144, seed=20261006, holdout_modulus=1024):
+    def __init__(self, patterns, block_records=262144, seed=20261006, holdout_modulus=1024,
+                 q_paths=()):
         if block_records < 1 or block_records > np.iinfo(np.uint32).max:
             raise ValueError("Invalid archive block size")
         if holdout_modulus < 2 or holdout_modulus & (holdout_modulus - 1):
             raise ValueError("Archive holdout modulus must be a power of two >= 2")
         paths = sorted({str(Path(p).resolve()) for pattern in patterns for p in glob.glob(pattern)})
+        q_paths = {str(Path(p).resolve(strict=True)) for p in q_paths}
+        if not q_paths.issubset(paths):
+            raise ValueError("--archive-q-data must be included in --data")
         if not paths:
             raise ValueError("No archives match --data")
         self.paths, self.maps, self.blocks, self.heldout = paths, [], [], []
+        self.q_scores = []
         self.raw_count, holdout_count = 0, 0
         sources = []
         for path in paths:
@@ -127,6 +182,8 @@ class Archive:
                 raise ValueError(f"{path}: archive size is not a multiple of 32")
             count = size // 32
             source = {"path": path, "bytes": size, "records": count}
+            if path in q_paths:
+                source["target_space"] = "bt4-q"
             if remote is not None:
                 source["sha256"] = remote.descriptor["sha256"]
             sources.append(source)
@@ -135,6 +192,7 @@ class Archive:
             shard = len(self.maps)
             records = remote if remote is not None else np.memmap(path, dtype=ARCHIVE_DTYPE, mode="r", shape=(count,))
             self.maps.append(records)
+            self.q_scores.append(path in q_paths)
             self.raw_count += count
             for start in range(0, count, block_records):
                 end = min(start + block_records, count)
@@ -166,39 +224,72 @@ class Archive:
         view.count = self.split_receipt["holdout_records"]
         return view
 
-    def batches(self, batch_size, seed, shuffle=True):
+    def _serial_blocks(self, order, rng, shuffle):
+        for block_id in order:
+            shard, start, end = self.blocks[block_id]
+            selected = self.heldout[block_id]
+            if self.split == "train":
+                indexes = _training_indexes(end - start, selected)
+                if not len(indexes):
+                    continue
+                if shuffle:
+                    rng.shuffle(indexes)
+                records = canonical_records(self.maps[shard][start + indexes], self.q_scores[shard])
+            else:
+                if not len(selected):
+                    continue
+                # Cache canonical validation rows in source order.
+                records = self._holdout_cache[block_id]
+                if records is None:
+                    records = canonical_records(self.maps[shard][start + selected.astype(np.intp)],
+                                                self.q_scores[shard])
+                    self._holdout_cache[block_id] = records
+                if shuffle:
+                    indexes = np.arange(len(records))
+                    rng.shuffle(indexes)
+                    records = records[indexes]
+            yield shard, records
+
+    def _worker_blocks(self, order, rng, shuffle, feeder):
+        training = self.split == "train"
+
+        def jobs():
+            for block_id in order:
+                shard, start, end = self.blocks[block_id]
+                selected = self.heldout[block_id]
+                if (len(selected) == end - start if training else not len(selected)):
+                    continue
+                if not training and self._holdout_cache[block_id] is not None:
+                    yield block_id, None
+                else:
+                    mapping = self.maps[shard]
+                    source = str(mapping.filename) if isinstance(mapping, np.memmap) else mapping
+                    shuffle_rows = end - start - len(selected) if training and shuffle else 0
+                    yield block_id, BlockRead(source, start, end, ARCHIVE_DTYPE, _read_archive_block,
+                                              (selected, training, self.q_scores[shard]), shuffle_rows)
+
+        max_rows = max(end - start for _, start, end in self.blocks)
+        planned_shuffle = rng if training and shuffle else None
+        for block_id, records in feeder.blocks(jobs(), max_rows, RECORD_DTYPE, shuffle_rng=planned_shuffle):
+            if not training:
+                if records is not None:
+                    self._holdout_cache[block_id] = records
+                records = self._holdout_cache[block_id]
+                if shuffle:
+                    records = records.copy()
+                    rng.shuffle(records)
+            yield self.blocks[block_id][0], records
+
+    def batches(self, batch_size, seed, shuffle=True, *, feeder=None):
         if batch_size < 1:
             raise ValueError("Batch size must be positive")
         rng = np.random.default_rng(seed)
         order = rng.permutation(len(self.blocks)) if shuffle else range(len(self.blocks))
         pending = np.empty(0, dtype=RECORD_DTYPE)
         pending_spans = []
-        for block_id in order:
-            shard, start, end = self.blocks[block_id]
-            selected = self.heldout[block_id]
-            if self.split == "train":
-                keep = np.ones(end - start, dtype=bool)
-                keep[selected] = False
-                indexes = np.flatnonzero(keep)
-                if not len(indexes):
-                    continue
-                if shuffle:
-                    rng.shuffle(indexes)
-                records = canonical_records(self.maps[shard][start + indexes])
-            else:
-                if not len(selected):
-                    continue
-                # First materialize each block in source order. This makes
-                # later order/shuffle choices independent of cache warmup.
-                records = self._holdout_cache[block_id]
-                if records is None:
-                    # Sparse offsets fit uint32; absolute rows can exceed 2^32.
-                    records = canonical_records(self.maps[shard][start + selected.astype(np.intp)])
-                    self._holdout_cache[block_id] = records
-                if shuffle:
-                    indexes = np.arange(len(records))
-                    rng.shuffle(indexes)
-                    records = records[indexes]
+        blocks = (self._serial_blocks(order, rng, shuffle) if feeder is None else
+                  self._worker_blocks(order, rng, shuffle, feeder))
+        for shard, records in blocks:
             if len(pending):
                 take = min(batch_size - len(pending), len(records))
                 pending = np.concatenate((pending, records[:take]))

@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const checkpointVersion = 2
+const (
+	legacyCheckpointVersion = 2
+	checkpointVersion       = 3
+)
 
 // Count the underlying Int63 calls, including Intn rejection sampling. Wrapping
 // Source (not Source64) preserves the original driver's Intn stream exactly.
@@ -65,6 +68,7 @@ type campaignRecipe struct {
 	Single        bool              `json:"single"`
 	TimeMs        int               `json:"time_ms"`
 	IncMs         int               `json:"inc_ms"`
+	Nodes         int               `json:"nodes,omitempty"`
 	MaxMoves      int               `json:"max_moves"`
 	REnd          float64           `json:"r_end"`
 	AFrac         float64           `json:"a_frac"`
@@ -87,12 +91,12 @@ func fileSHA(path string) (string, error) {
 }
 
 func makeRecipe(enginePath string, openings [][]string, params []*pvar,
-	iters, pairs int, single bool, timeMs, incMs int, rEnd, aFrac float64,
+	iters, pairs int, single bool, timeMs, incMs, maxMoves int, rEnd, aFrac float64,
 	report int, seed int64, lowPower bool, engineOptions ...string) (campaignRecipe, error) {
 	r := campaignRecipe{Openings: len(openings), GoVersion: runtime.Version(),
 		GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, GOMAXPROCS: runtime.GOMAXPROCS(0),
 		RNG: "math/rand.NewSource/Int63-count-v1", Seed: seed, Iterations: iters,
-		Pairs: pairs, Single: single, TimeMs: timeMs, IncMs: incMs, MaxMoves: 200,
+		Pairs: pairs, Single: single, TimeMs: timeMs, IncMs: incMs, MaxMoves: maxMoves,
 		REnd: rEnd, AFrac: aFrac, Report: report, LowPower: lowPower}
 	r.EngineOptions = append([]string(nil), engineOptions...)
 	var err error
@@ -183,18 +187,26 @@ func writeCheckpoint(path string, iter int, params []*pvar, plusPct float64, rec
 	return f.Close()
 }
 
+type campaignResume struct {
+	iter           int
+	rng            *rand.Rand
+	source         *campaignSource
+	legacyTunerSHA string
+}
+
 // Validate the whole history before changing theta. Replaying the exact draws
 // for saved iterations both restores the RNG and verifies the recorded counter.
 // This restores optimizer inputs, not wall-clock game outcomes or engine state.
-func loadCheckpoint(path string, params []*pvar, recipe campaignRecipe) (int, *rand.Rand, *campaignSource, error) {
+func loadCheckpoint(path string, params []*pvar, recipe campaignRecipe) (campaignResume, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, nil, nil, err
+		return campaignResume{}, err
 	}
 	defer f.Close()
 	rng, source := newCampaignRNG(recipe.Seed)
 	r := bufio.NewReader(f)
 	var last checkpoint
+	var legacyTunerSHA string
 	rows := 0
 	for {
 		line, err := r.ReadString('\n')
@@ -202,41 +214,58 @@ func loadCheckpoint(path string, params []*pvar, recipe campaignRecipe) (int, *r
 			break
 		}
 		if err != nil {
-			return 0, nil, nil, fmt.Errorf("checkpoint row %d is incomplete: %w", rows+1, err)
+			return campaignResume{}, fmt.Errorf("checkpoint row %d is incomplete: %w", rows+1, err)
 		}
 		rows++
 		if strings.TrimSpace(line) == "" {
-			return 0, nil, nil, fmt.Errorf("empty checkpoint row %d", rows)
+			return campaignResume{}, fmt.Errorf("empty checkpoint row %d", rows)
 		}
 		var cp checkpoint
 		dec := json.NewDecoder(bytes.NewBufferString(line))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&cp); err != nil {
-			return 0, nil, nil, fmt.Errorf("checkpoint row %d: %w", rows, err)
+			return campaignResume{}, fmt.Errorf("checkpoint row %d: %w", rows, err)
 		}
 		if err := dec.Decode(new(any)); err != io.EOF {
-			return 0, nil, nil, fmt.Errorf("checkpoint row %d has trailing data", rows)
+			return campaignResume{}, fmt.Errorf("checkpoint row %d has trailing data", rows)
 		}
-		if cp.Version != checkpointVersion {
-			return 0, nil, nil, fmt.Errorf("checkpoint row %d is legacy or unsupported; start a new tune", rows)
+		want := recipe
+		switch cp.Version {
+		case legacyCheckpointVersion:
+			// The v2 driver hardcoded 200 plies. Accept its tuner digest only in
+			// a consistent prefix and continue to compare every other recipe field.
+			if recipe.MaxMoves != defaultMaxMoves || last.Version == checkpointVersion {
+				return campaignResume{}, fmt.Errorf("checkpoint row %d: v2 requires a %d-ply recipe and must precede v3 rows", rows, defaultMaxMoves)
+			}
+			if rows == 1 {
+				digest, err := hex.DecodeString(cp.Recipe.TunerSHA)
+				if err != nil || len(digest) != sha256.Size {
+					return campaignResume{}, fmt.Errorf("invalid v2 tuner SHA-256 at row %d", rows)
+				}
+				legacyTunerSHA = cp.Recipe.TunerSHA
+			}
+			want.TunerSHA = legacyTunerSHA
+		case checkpointVersion:
+		default:
+			return campaignResume{}, fmt.Errorf("unsupported checkpoint version at row %d; start a new tune", rows)
 		}
-		if !reflect.DeepEqual(cp.Recipe, recipe) {
-			return 0, nil, nil, fmt.Errorf("checkpoint recipe mismatch at row %d; reuse exact binaries, openings and flags", rows)
+		if !reflect.DeepEqual(cp.Recipe, want) {
+			return campaignResume{}, fmt.Errorf("checkpoint recipe mismatch at row %d; check binaries, openings and flags", rows)
 		}
 		if last.Iter == recipe.Iterations || cp.Iter != min(last.Iter+recipe.Report, recipe.Iterations) || cp.Iter <= last.Iter {
-			return 0, nil, nil, fmt.Errorf("invalid checkpoint iteration %d at row %d", cp.Iter, rows)
+			return campaignResume{}, fmt.Errorf("invalid checkpoint iteration %d at row %d", cp.Iter, rows)
 		}
 		if _, err := time.Parse(time.RFC3339, cp.Time); err != nil {
-			return 0, nil, nil, fmt.Errorf("invalid checkpoint time at row %d", rows)
+			return campaignResume{}, fmt.Errorf("invalid checkpoint time at row %d", rows)
 		}
 		if !finite(cp.PlusPct) || cp.PlusPct < 0 || cp.PlusPct > 100 || len(cp.Theta) != len(params) || len(cp.Rounded) != len(params) {
-			return 0, nil, nil, fmt.Errorf("invalid checkpoint values at row %d", rows)
+			return campaignResume{}, fmt.Errorf("invalid checkpoint values at row %d", rows)
 		}
 		for _, p := range params {
 			v, ok := cp.Theta[p.name]
 			rounded, roundOK := cp.Rounded[p.name]
 			if !ok || !roundOK || !finite(v) || v < p.min || v > p.max || rounded != clampRound(v, p.min, p.max) {
-				return 0, nil, nil, fmt.Errorf("invalid theta or rounded value for %s at row %d", p.name, rows)
+				return campaignResume{}, fmt.Errorf("invalid theta or rounded value for %s at row %d", p.name, rows)
 			}
 		}
 		for k := last.Iter; k < cp.Iter; k++ {
@@ -250,15 +279,15 @@ func loadCheckpoint(path string, params []*pvar, recipe campaignRecipe) (int, *r
 			}
 		}
 		if source.draws != cp.RNGDraws {
-			return 0, nil, nil, fmt.Errorf("RNG counter mismatch at row %d", rows)
+			return campaignResume{}, fmt.Errorf("RNG counter mismatch at row %d", rows)
 		}
 		last = cp
 	}
 	if rows == 0 {
-		return 0, nil, nil, fmt.Errorf("checkpoint history is empty")
+		return campaignResume{}, fmt.Errorf("checkpoint history is empty")
 	}
 	for _, p := range params {
 		p.theta = last.Theta[p.name]
 	}
-	return last.Iter, rng, source, nil
+	return campaignResume{iter: last.Iter, rng: rng, source: source, legacyTunerSHA: legacyTunerSHA}, nil
 }

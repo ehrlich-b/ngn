@@ -4,7 +4,7 @@
 // balanced openings (each played twice, colors reversed, for variance
 // reduction), detects game ends authoritatively via the engine package
 // (checkmate/stalemate/threefold/50-move), and runs a Generalized SPRT on the
-// trinomial score, stopping as soon as the log-likelihood ratio crosses a bound.
+// pentanomial score. Use -capped-penta for the prospective complete-pair rule.
 //
 // It defaults to FIXED-DEPTH games (go depth N), not time-based. That removes
 // time noise entirely and asks the question we actually care about for tuning:
@@ -23,8 +23,11 @@
 package main
 
 import (
+	"compress/gzip"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/rand"
@@ -46,19 +49,31 @@ type spec struct {
 	pairID     int // the two reversed-color games of an opening share a pairID
 }
 
-// gameOutcome carries a finished game's result back with its pair identity so the
-// consumer can score the pentanomial (pair-outcome) distribution.
+// gameOutcome reports a scored game or a missing round in a capped pair.
 type gameOutcome struct {
-	pairID int
-	res    uci.GameResult
-	game   spec
-	moves  []string
+	pairID  int
+	res     uci.GameResult
+	game    spec
+	moves   []string
+	clock   []uci.MoveClock
+	failure string
 }
 
-// pairAcc accumulates the two games of a reversed-color opening pair.
-type pairAcc struct {
-	points float64 // new-POV points so far (each game 1 / 0.5 / 0)
-	games  int
+type pairScores struct {
+	bins    [5]int
+	pending map[int]float64 // first game's points, keyed by opening pair
+}
+
+func (p *pairScores) add(pairID int, outcome uci.Outcome) bool {
+	points := gamePoints(outcome)
+	first, ok := p.pending[pairID]
+	if !ok {
+		p.pending[pairID] = points
+		return false
+	}
+	p.bins[int(2*(first+points))]++
+	delete(p.pending, pairID)
+	return true
 }
 
 // optionFlags keeps UCI options in command-line order, including paths with spaces.
@@ -84,8 +99,9 @@ func main() {
 	basePath := flag.String("base", "./build/ngn_base", "baseline engine binary")
 	depth := flag.Int("depth", 9, "fixed search depth per move (0 = use -movetime)")
 	movetime := flag.Int("movetime", 0, "ms per move (overrides -depth when > 0)")
-	tc := flag.String("tc", "", "real tournament clock SECONDS[+INC] (e.g. 60+1 = 60s + 1s/move); the I4 flag-detection instrument, concurrency 1 unless -concurrency is set explicitly")
+	tc := flag.String("tc", "", "real tournament clock MOVES/SECONDS (renewed) or SECONDS[+INC] (e.g. 60+1 = 60s + 1s/move); the I4 flag-detection instrument, concurrency 1 unless -concurrency is set explicitly")
 	nodes := flag.Int("nodes", 0, "fixed node budget per move (overrides -depth; deterministic, credits ordering+eval, cool at any concurrency)")
+	allowSlowBuild := flag.Bool("allow-slow-build", false, "allow unverified or slow Go engines in timed games (logs a warning)")
 	baseDepth := flag.Int("basedepth", 0, "base engine depth (0 = same as -depth; set lower as a positive control / depth ladder)")
 	elo0 := flag.Float64("elo0", -3, "SPRT H0 elo bound (mill regime: symmetric sign test [-3,3])")
 	elo1 := flag.Float64("elo1", 3, "SPRT H1 elo bound (mill regime: symmetric sign test [-3,3])")
@@ -93,6 +109,7 @@ func main() {
 	beta := flag.Float64("beta", 0.05, "SPRT type-II error")
 	maxGames := flag.Int("maxgames", 20000, "hard cap on games (mill: high so the SPRT reaches an LLR bound, not the cap)")
 	minGames := flag.Int("mingames", 200, "minimum games before the SPRT stop bound can fire")
+	cappedPenta := flag.Bool("capped-penta", false, "stop a match on complete pairs using Elo [0,10], alpha=beta=0.05, min 400 and cap 2000 games")
 	maxMoves := flag.Int("maxmoves", 200, "ply cap per game (then adjudicated draw)")
 	openingsFile := flag.String("openings", "", "file of opening move-sequences (one per line); default = built-in set")
 	concurrency := flag.Int("concurrency", 2, "parallel games")
@@ -104,16 +121,26 @@ func main() {
 	balanceDepth := flag.Int("balancedepth", 8, "search depth used to score opening balance")
 	outFile := flag.String("out", "", "output file for -genbook")
 	seed := flag.Int64("seed", 1, "RNG seed for -genbook")
+	tracePath := flag.String("clocktrace", "", "write per-side search banks and renewals as JSONL")
 	pgnPath := flag.String("pgn", "", "write all completed games as standard PGN")
+	clockGamePrefix := flag.String("clock-game-prefix", "", "write per-move clock JSONL beside -pgn, using PREFIX/PGN-Round as game ID (requires -tc)")
 	calibrate := flag.Int("calibrate", 0, "simulate this many trials per hypothesis using the native penta LLR; no engines")
 	calibratePenta := flag.String("calibrate-penta", "6,32,116,44,2", "observed five-bin pair shape for calibration")
-	gameTimeout := flag.Int("gametimeout", 0, "per-game wall-clock watchdog deadline in seconds (0 = auto from mode); a hung game is dumped+killed+voided so the run survives the cmd/sprt I/O deadlock")
+	gameTimeout := flag.Int("gametimeout", 0, "per-game wall-clock watchdog deadline in seconds (0 = auto from mode); a hung game is voided, or retried once in capped mode unless -noretries is set")
 	resignScore := flag.Int("resignscore", 0, "adjudicate a decisive game when |white-POV eval| >= this cp for -resignplies consecutive plies (0 = off); mill-throughput lever, needs an A/A before a run trusts it for a verdict")
 	resignPlies := flag.Int("resignplies", 4, "consecutive searched plies required for -resignscore (>=2 = two-sided)")
 	drawScore := flag.Int("drawscore", 0, "adjudicate a draw when |white-POV eval| <= this cp for -drawplies consecutive plies past -drawminplies (0 = off)")
 	drawPlies := flag.Int("drawplies", 8, "consecutive searched plies required for -drawscore")
 	drawMinPlies := flag.Int("drawminplies", 80, "no draw adjudication before this many plies (default 80 = move 40)")
 	flag.Parse()
+	if *cappedPenta {
+		if *calibrate > 0 || *genBook > 0 {
+			log.Fatal("-capped-penta requires a match")
+		}
+		if err := configureCappedPenta(flag.CommandLine); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if *calibrate > 0 {
 		runCalibration(*calibrate, *calibratePenta, *elo0, *elo1, *alpha, *beta, *minGames, *maxGames, *seed)
 		return
@@ -130,12 +157,6 @@ func main() {
 	}
 	if len(openings) == 0 {
 		log.Fatal("no usable openings")
-	}
-
-	for _, p := range []string{*newPath, *basePath} {
-		if _, err := os.Stat(p); err != nil {
-			log.Fatalf("engine binary not found: %s (build it first)", p)
-		}
 	}
 
 	newDepth := *depth
@@ -156,20 +177,31 @@ func main() {
 	if *nodes > 0 {
 		mode = fmt.Sprintf("nodes %d/move", *nodes)
 	}
-	tcTimeMs, tcIncMs := 0, 0
+	tcTimeMs, tcIncMs, tcMoves := 0, 0, 0
 	if *tc != "" {
-		parts := strings.SplitN(*tc, "+", 2)
-		base, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-		if err != nil || base <= 0 {
-			log.Fatalf("bad -tc %q (want SECONDS or SECONDS+INC, e.g. 60+1)", *tc)
-		}
-		tcTimeMs = int(base * 1000)
-		if len(parts) == 2 {
-			inc, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-			if err != nil || inc < 0 {
-				log.Fatalf("bad -tc increment in %q", *tc)
+		base := 0.0
+		repeating := strings.Contains(*tc, "/")
+		if repeating {
+			parsed, err := uci.ParseTimeControl(*tc, *maxMoves)
+			if err != nil {
+				log.Fatal(err)
 			}
-			tcIncMs = int(inc * 1000)
+			tcTimeMs, tcMoves = parsed.TimeMs, parsed.Moves
+		} else {
+			parts := strings.SplitN(*tc, "+", 2)
+			var err error
+			base, err = strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+			if err != nil || base <= 0 {
+				log.Fatalf("bad -tc %q (want SECONDS or SECONDS+INC, e.g. 60+1)", *tc)
+			}
+			tcTimeMs = int(base * 1000)
+			if len(parts) == 2 {
+				inc, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+				if err != nil || inc < 0 {
+					log.Fatalf("bad -tc increment in %q", *tc)
+				}
+				tcIncMs = int(inc * 1000)
+			}
 		}
 		// Real-clock results are load-dependent (worse than movetime); force serial
 		// UNLESS the operator explicitly opts into a concurrency for a null-tested rig.
@@ -184,7 +216,33 @@ func main() {
 		} else {
 			*concurrency = 1
 		}
-		mode = fmt.Sprintf("real clock %.0fs+%.1fs (concurrency %d)", base, float64(tcIncMs)/1000, *concurrency)
+		if repeating {
+			mode = fmt.Sprintf("real clock %s (concurrency %d)", *tc, *concurrency)
+		} else {
+			mode = fmt.Sprintf("real clock %.0fs+%.1fs (concurrency %d)", base, float64(tcIncMs)/1000, *concurrency)
+		}
+	}
+
+	if *tracePath != "" && tcTimeMs <= 0 {
+		log.Fatal("-clocktrace requires -tc")
+	}
+	if *clockGamePrefix != "" && (*pgnPath == "" || tcTimeMs <= 0) {
+		log.Fatal("-clock-game-prefix requires -pgn and -tc")
+	}
+
+	closeLog, err := openMatchLog(*pgnPath)
+	if err != nil {
+		log.Fatalf("open match.log: %v", err)
+	}
+	defer closeLog()
+
+	// Match the precedence of PlayGame: -tc wins over -nodes, which
+	// wins over -movetime. The depth flag is only a fallback.
+	timed := tcTimeMs > 0 || (*nodes <= 0 && *movetime > 0)
+	newEngine, newErr := checkEngineBuild("new", *newPath, timed, *allowSlowBuild)
+	baseEngine, baseErr := checkEngineBuild("base", *basePath, timed, *allowSlowBuild)
+	if newErr != nil || baseErr != nil {
+		log.Fatal("engine build validation failed; aborting before startup")
 	}
 
 	lower := math.Log(*beta / (1 - *alpha))
@@ -198,6 +256,10 @@ func main() {
 		mode, len(openings), *concurrency, uci.PowerNote(*lowPower))
 	fmt.Printf("H0: elo<=%.1f   H1: elo>=%.1f   (alpha=%.2f beta=%.2f -> LLR bounds [%.2f, %.2f])\n\n",
 		*elo0, *elo1, *alpha, *beta, lower, upper)
+	if *cappedPenta {
+		fmt.Printf("Capped penta: %d–%d games in complete pairs, pLLR bounds [%+.3f, %+.3f]\n\n",
+			*minGames, *maxGames, lower, upper)
+	}
 
 	adj := uci.AdjConfig{
 		ResignScore: *resignScore, ResignPlies: max(1, *resignPlies),
@@ -209,30 +271,32 @@ func main() {
 	}
 
 	runSPRT(runConfig{
-		newPath: *newPath, basePath: *basePath,
+		newPath: newEngine, basePath: baseEngine,
 		newOptions: newOptions, baseOptions: baseOptions,
 		newDepth: newDepth, baseDepth: baseD, movetime: *movetime, nodes: *nodes, maxMoves: *maxMoves,
-		tcTimeMs: tcTimeMs, tcIncMs: tcIncMs, gameTimeout: *gameTimeout,
+		tcTimeMs: tcTimeMs, tcIncMs: tcIncMs, tcMoves: tcMoves, tracePath: *tracePath, gameTimeout: *gameTimeout,
 		elo0: *elo0, elo1: *elo1, lower: lower, upper: upper,
 		maxGames: *maxGames, minGames: *minGames, concurrency: *concurrency, lowPower: *lowPower,
-		adj:       adj,
-		noRetries: *noRetries,
-		pgnPath:   *pgnPath,
+		cappedPenta:     *cappedPenta,
+		adj:             adj,
+		noRetries:       *noRetries,
+		pgnPath:         *pgnPath,
+		clockGamePrefix: *clockGamePrefix,
 	}, openings)
 }
 
 type runConfig struct {
-	pgnPath                         string
-	newPath, basePath               string
-	newOptions, baseOptions         []string
-	newDepth, baseDepth, movetime   int
-	nodes                           int
-	tcTimeMs, tcIncMs               int
-	maxMoves, gameTimeout           int
-	elo0, elo1, lower, upper        float64
-	maxGames, minGames, concurrency int
-	lowPower, noRetries             bool
-	adj                             uci.AdjConfig
+	pgnPath, clockGamePrefix, tracePath string
+	newPath, basePath                   string
+	newOptions, baseOptions             []string
+	newDepth, baseDepth, movetime       int
+	nodes                               int
+	tcTimeMs, tcIncMs, tcMoves          int
+	maxMoves, gameTimeout               int
+	elo0, elo1, lower, upper            float64
+	maxGames, minGames, concurrency     int
+	lowPower, noRetries, cappedPenta    bool
+	adj                                 uci.AdjConfig
 }
 
 func runSPRT(cfg runConfig, openings [][]string) {
@@ -244,6 +308,34 @@ func runSPRT(cfg runConfig, openings [][]string) {
 			log.Fatal(err)
 		}
 		defer pgn.Close()
+	}
+	clockEpoch := time.Now()
+	var clock *clockLog
+	if cfg.clockGamePrefix != "" {
+		var err error
+		clock, err = openClockLog(cfg.pgnPath)
+		if err != nil {
+			log.Fatalf("clock telemetry: %v", err)
+		}
+	}
+	var traceFile io.Writer
+	var traceMu sync.Mutex
+	if cfg.tracePath != "" {
+		file, err := os.OpenFile(cfg.tracePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer file.Close()
+		traceFile = file
+		if strings.HasSuffix(cfg.tracePath, ".gz") {
+			compressed := gzip.NewWriter(file)
+			defer func() {
+				if err := compressed.Close(); err != nil {
+					log.Fatalf("close clock trace: %v", err)
+				}
+			}()
+			traceFile = compressed
+		}
 	}
 	// Build the work list: each opening twice with reversed colors. At fixed
 	// depth OR fixed nodes a repeated (opening,color) is a deterministic replay
@@ -271,16 +363,22 @@ func runSPRT(cfg runConfig, openings [][]string) {
 	total := min(len(specs), cfg.maxGames)
 	specs = specs[:total]
 
-	specCh := make(chan spec, total)
-	for _, s := range specs {
-		specCh <- s
+	var pairJobs chan [2]spec
+	var specCh chan spec
+	if cfg.cappedPenta {
+		pairJobs = make(chan [2]spec)
+	} else {
+		specCh = make(chan spec, total)
+		for _, s := range specs {
+			specCh <- s
+		}
+		close(specCh)
 	}
-	close(specCh)
 
 	gameCfg := uci.GameConfig{
 		NewDepth: cfg.newDepth, BaseDepth: cfg.baseDepth,
 		Movetime: cfg.movetime, Nodes: cfg.nodes, MaxMoves: cfg.maxMoves,
-		TCTimeMs: cfg.tcTimeMs, TCIncMs: cfg.tcIncMs,
+		TCTimeMs: cfg.tcTimeMs, TCIncMs: cfg.tcIncMs, TCMoves: cfg.tcMoves,
 		Adj: cfg.adj,
 	}
 
@@ -288,6 +386,7 @@ func runSPRT(cfg runConfig, openings [][]string) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	deadline := watchdogDeadline(cfg)
+	matchFolder := matchDir(cfg.pgnPath)
 	for w := 0; w < cfg.concurrency; w++ {
 		wg.Add(1)
 		go func() {
@@ -304,24 +403,73 @@ func runSPRT(cfg runConfig, openings [][]string) {
 			// Closure (not `defer uci.Stop(newEng)`) so that if a wedge forces an engine
 			// RESTART below, the fresh handles are the ones stopped at exit.
 			defer func() { uci.Stop(newEng); uci.Stop(baseEng) }()
-			for s := range specCh {
-				select {
-				case <-stop:
-					return
-				default:
+			play := func(s spec) string {
+				if newEng == nil {
+					newEng = startEngine(cfg.newPath, "new", cfg.lowPower, cfg.newOptions)
+				}
+				if baseEng == nil {
+					baseEng = startEngine(cfg.basePath, "base", cfg.lowPower, cfg.baseOptions)
+				}
+				if newEng == nil || baseEng == nil {
+					if cfg.cappedPenta {
+						return "engine restart failed"
+					}
+					log.Printf("engine restart failed after a move timeout (new ok=%v, base ok=%v); this worker exits", newEng != nil, baseEng != nil)
+					return "engine restart failed"
 				}
 				localCfg := gameCfg
+				var traces []uci.ClockTrace
+				if traceFile != nil {
+					traces = make([]uci.ClockTrace, 0, cfg.maxMoves)
+					localCfg.Trace = func(clock uci.ClockTrace) { traces = append(traces, clock) }
+				}
 				var moves []string
 				if pgn != nil {
 					localCfg.MovesOut = &moves
 				}
-				res, ok := playWatch(newEng, baseEng, s.opening, s.newIsWhite, localCfg, deadline)
+				var samples []uci.MoveClock
+				if clock != nil {
+					samples = make([]uci.MoveClock, 0, cfg.maxMoves)
+					localCfg.ClockOut = &samples
+				}
+				res, ok, hung := playWatch(newEng, baseEng, s, localCfg, deadline, matchFolder)
+				if ok && traceFile != nil {
+					traceMu.Lock()
+					encoder := json.NewEncoder(traceFile)
+					for _, clock := range traces {
+						row := struct {
+							Pair       int  `json:"pair"`
+							NewIsWhite bool `json:"new_is_white"`
+							uci.ClockTrace
+						}{s.pairID, s.newIsWhite, clock}
+						if err := encoder.Encode(row); err != nil {
+							log.Fatalf("clock trace: %v", err)
+						}
+					}
+					traceMu.Unlock()
+				}
+				if hung != nil {
+					samples = nil
+					// SIGQUIT may have killed the process. Retire it even if it survived,
+					// since its UCI stream can still contain output from the timed-out search.
+					uci.Kill(hung)
+					if hung == newEng {
+						newEng = nil
+					} else {
+						baseEng = nil
+					}
+				}
 				if res.Reason == "search-error" || (cfg.noRetries && res.Reason == "engine-error") {
 					uci.Stop(newEng)
 					uci.Stop(baseEng)
 					log.Fatalf("%s: run aborted without scoring the faulted game", res.Reason)
 				}
 				if !ok {
+					if cfg.cappedPenta {
+						// playWatch killed both engines. The next attempt needs fresh handles.
+						newEng, baseEng = nil, nil
+						return res.Reason
+					}
 					if cfg.noRetries {
 						log.Fatal("WATCHDOG: strict run aborted without retry")
 					}
@@ -331,29 +479,57 @@ func runSPRT(cfg runConfig, openings [][]string) {
 					baseEng = uci.StartWithOptions(cfg.basePath, "base", cfg.lowPower, cfg.baseOptions)
 					if newEng == nil || baseEng == nil {
 						log.Printf("WATCHDOG: engine restart failed after a wedge; this worker exits, others continue")
+						return "engine restart failed"
+					}
+					return ""
+				}
+				results <- gameOutcome{pairID: s.pairID, res: res, game: s, moves: moves, clock: samples}
+				return ""
+			}
+			if cfg.cappedPenta {
+				for pair := range pairJobs {
+					if !playCappedPair(pair, play, results, cfg.noRetries) {
 						return
 					}
-					continue
 				}
-				results <- gameOutcome{pairID: s.pairID, res: res, game: s, moves: moves}
+				return
+			}
+			for s := range specCh {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if play(s) != "" {
+					return
+				}
 			}
 		}()
 	}
 	go func() { wg.Wait(); close(results) }()
 
 	var w, d, l int
-	var newFlags, baseFlags int    // real-clock flag-outs (time-forfeit) by side
-	var adjWins, adjDraws int      // games ended early by score adjudication
-	var penta [5]int               // pair-outcome counts; idx = 2*(pair points), 0..4
-	pairProg := map[int]*pairAcc{} // pairID -> the pair's first game, awaiting its partner
+	var newFlags, baseFlags int // real-clock flag-outs (time-forfeit) by side
+	var adjWins, adjDraws int   // games ended early by score adjudication
+	var missingGames int
+	penta := pairScores{pending: make(map[int]float64)}
 	start := time.Now()
-	stopped := false
-	verdict := "INCONCLUSIVE (ran out of games — add openings or raise -maxgames)"
-	for ro := range results {
+	var decision sprtDecision
+	collect := func(ro gameOutcome) bool {
+		if ro.failure != "" {
+			missingGames++
+			fmt.Printf("Incomplete pair: round %s (%s)\n", ro.round(), ro.failure)
+			return true
+		}
 		r := ro.res
 		if pgn != nil {
 			if err := writeGamePGN(pgn, ro, cfg); err != nil {
 				log.Fatalf("PGN capture: %v", err)
+			}
+		}
+		if clock != nil {
+			if err := clock.writeGame(clockEpoch, ro, cfg); err != nil {
+				log.Fatalf("clock telemetry: %v", err)
 			}
 		}
 		switch r.Res {
@@ -377,38 +553,31 @@ func runSPRT(cfg runConfig, openings [][]string) {
 		case "adj-draw":
 			adjDraws++
 		}
-		// Pentanomial: accumulate the two games of a pair, then bucket the pair.
-		pa := pairProg[ro.pairID]
-		if pa == nil {
-			pa = &pairAcc{}
-			pairProg[ro.pairID] = pa
-		}
-		pa.points += gamePoints(r.Res)
-		pa.games++
-		if pa.games == 2 {
-			penta[int(pa.points*2+0.5)]++
-			delete(pairProg, ro.pairID)
-		}
+		completedPair := penta.add(ro.pairID, r.Res)
 		n := w + d + l
 		llr := sprtLLR(w, d, l, cfg.elo0, cfg.elo1)
 		est, lo, hi := rating.RelativeElo(w, d, l)
-		pLLR, _, _, _, _ := pentaStats(penta, cfg.elo0, cfg.elo1)
+		pLLR, pairs, _, _, _ := pentaStats(penta.bins, cfg.elo0, cfg.elo1)
 		fmt.Printf("G%-4d %2dW %2dD %2dL  %5.1f%%  elo %+6.1f [%+.0f,%+.0f]  LLR %+6.2f  pLLR %+6.2f  %-12s\n",
 			n, w, d, l, 100*rating.Score(w, d)/float64(n), est, lo, hi, llr, pLLR, r.Reason)
 
-		// Pentanomial pLLR is the stop stat (pair-variance reduction ~= 2x fewer
-		// games than the trinomial llr; both share the same alpha/beta bounds).
-		if !stopped && n >= cfg.minGames && (pLLR >= cfg.upper || pLLR <= cfg.lower) {
-			if pLLR >= cfg.upper {
-				verdict = fmt.Sprintf("H1 ACCEPTED: new is stronger (>= %.0f ELO)", cfg.elo1)
-			} else {
-				verdict = fmt.Sprintf("H0 ACCEPTED: new is NOT better (<= %.0f ELO)", cfg.elo0)
+		return missingGames == 0 && decision.observe(cfg, n, pairs, completedPair, pLLR)
+	}
+	if cfg.cappedPenta {
+		collectPairedResults(specs, pairJobs, results, collect)
+	} else {
+		for outcome := range results {
+			if collect(outcome) {
+				close(stop)
 			}
-			close(stop)
-			stopped = true
 		}
 	}
 
+	if clock != nil {
+		if err := clock.Close(); err != nil {
+			log.Fatalf("clock telemetry: %v", err)
+		}
+	}
 	w0, d0, l0 := w, d, l
 	n := w0 + d0 + l0
 	est, lo, hi := rating.RelativeElo(w0, d0, l0)
@@ -416,18 +585,38 @@ func runSPRT(cfg runConfig, openings [][]string) {
 	fmt.Printf("Games: %d   W-D-L: %d-%d-%d   score: %.1f%%\n", n, w0, d0, l0, 100*rating.Score(w0, d0)/math.Max(1, float64(n)))
 	fmt.Printf("Elo(new - base): %+.1f   95%% CI [%+.0f, %+.0f]\n", est, lo, hi)
 	fmt.Printf("LLR: %+.2f   bounds [%.2f, %.2f]\n", sprtLLR(w0, d0, l0, cfg.elo0, cfg.elo1), cfg.lower, cfg.upper)
-	pLLR, pairs, pEst, pLo, pHi := pentaStats(penta, cfg.elo0, cfg.elo1)
+	pLLR, pairs, pEst, pLo, pHi := pentaStats(penta.bins, cfg.elo0, cfg.elo1)
 	fmt.Printf("Pentanomial [LL %d  LD %d  {LW,DD} %d  WD %d  WW %d] over %d pairs\n",
-		penta[0], penta[1], penta[2], penta[3], penta[4], pairs)
-	fmt.Printf("Penta Elo: %+.1f   95%% CI [%+.0f, %+.0f]   pLLR %+.2f  (THE decision stat; trinomial above is secondary)\n",
-		pEst, pLo, pHi, pLLR)
+		penta.bins[0], penta.bins[1], penta.bins[2], penta.bins[3], penta.bins[4], pairs)
+	if cfg.cappedPenta {
+		fmt.Printf("Penta Elo: %+.1f   95%% CI [%+.0f, %+.0f]   pLLR %+.2f  (includes drained pairs)\n",
+			pEst, pLo, pHi, pLLR)
+		if decision.verdict != "" {
+			fmt.Printf("Decision: %d games in %d complete pairs, pLLR %+.3f\n",
+				2*decision.pairs, decision.pairs, decision.llr)
+			fmt.Printf("Drain: %d games returned, %d additional complete pairs\n",
+				n-decision.games, pairs-decision.pairs)
+		}
+	} else {
+		fmt.Printf("Penta Elo: %+.1f   95%% CI [%+.0f, %+.0f]   pLLR %+.2f  (THE decision stat; trinomial above is secondary)\n",
+			pEst, pLo, pHi, pLLR)
+	}
 	if cfg.tcTimeMs > 0 {
 		fmt.Printf("Flag-outs (lost on time): new %d, base %d  of %d games  (goal: 0)\n", newFlags, baseFlags, n)
 	}
 	if adjWins+adjDraws > 0 {
 		fmt.Printf("Adjudicated early: %d decisive, %d draw  of %d games\n", adjWins, adjDraws, n)
 	}
-	fmt.Printf("Verdict: %s\n", verdict)
+	if missingGames != 0 {
+		log.Fatalf("capped SPRT failed: %d missing games after draining admitted pairs; no match verdict", missingGames)
+	}
+	if decision.verdict == "" {
+		decision.verdict = "INCONCLUSIVE (ran out of games — add openings or raise -maxgames)"
+		if cfg.cappedPenta {
+			decision.verdict = "INCONCLUSIVE (exhausted available games before reaching a bound or the cap)"
+		}
+	}
+	fmt.Printf("Verdict: %s\n", decision.verdict)
 }
 
 // watchdogDeadline is the per-game wall-clock cap after which a game is presumed
@@ -441,6 +630,9 @@ func watchdogDeadline(cfg runConfig) time.Duration {
 	}
 	var game time.Duration
 	switch {
+	case cfg.tcTimeMs > 0 && cfg.tcMoves > 0:
+		periods := int64(1 + ((cfg.maxMoves+1)/2+cfg.tcMoves-1)/cfg.tcMoves)
+		game = time.Duration(2*periods*int64(cfg.tcTimeMs)) * time.Millisecond
 	case cfg.tcTimeMs > 0:
 		perSide := cfg.tcTimeMs + cfg.tcIncMs*cfg.maxMoves/2
 		game = time.Duration(2*perSide) * time.Millisecond
@@ -458,19 +650,24 @@ func watchdogDeadline(cfg runConfig) time.Duration {
 // engines so PlayGame's blocked Scan() returns, and reports ok=false so the worker
 // voids the game and restarts engines. `done` is buffered so the abandoned
 // PlayGame goroutine never leaks when it finally returns after the kill.
-func playWatch(newEng, baseEng *uci.Engine, opening []string, newIsWhite bool, cfg uci.GameConfig, deadline time.Duration) (uci.GameResult, bool) {
+func playWatch(newEng, baseEng *uci.Engine, game spec, cfg uci.GameConfig, deadline time.Duration, matchFolder string) (uci.GameResult, bool, *uci.Engine) {
+	var hung *uci.Engine
+	cfg.OnMoveTimeout = func(eng *uci.Engine, move uci.MoveTimeout) {
+		reportMoveHang(matchFolder, game, eng, move)
+		hung = eng
+	}
 	done := make(chan uci.GameResult, 1)
-	go func() { done <- uci.PlayGame(newEng, baseEng, opening, newIsWhite, cfg) }()
+	go func() { done <- uci.PlayGame(newEng, baseEng, game.opening, game.newIsWhite, cfg) }()
 	select {
 	case r := <-done:
-		return r, true
+		return r, true, hung
 	case <-time.After(deadline):
 		buf := make([]byte, 1<<20)
 		n := runtime.Stack(buf, true)
 		fmt.Fprintf(os.Stderr, "WATCHDOG: a game exceeded %v — abandoning + restarting engines (presumed I/O deadlock). Full goroutine dump:\n%s\n", deadline, buf[:n])
-		uci.Stop(newEng)
-		uci.Stop(baseEng)
-		return uci.GameResult{Reason: "watchdog-void"}, false
+		uci.Kill(newEng)
+		uci.Kill(baseEng)
+		return uci.GameResult{Reason: watchdogVoid}, false, nil
 	}
 }
 

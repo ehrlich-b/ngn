@@ -131,7 +131,7 @@ func testTacticalAwareness(t *testing.T) int {
 				return
 			}
 
-			engineMove := result.BestMove.ToString()
+			engineMove := MoveToSAN(result.BestMove, pos)
 
 			// Check if engine chose a good move
 			choseGoodMove := false
@@ -180,21 +180,21 @@ func testMaterialEvaluation(t *testing.T, score *PlayQualityScore) int {
 	}{
 		{
 			name:           "Queen_vs_Rook",
-			fen:            "8/8/8/8/8/8/4Q3/4K2k b - - 0 1",
+			fen:            "r6k/8/8/8/8/8/4Q3/4K3 b - - 0 1",
 			expectedWinner: "white",
 			description:    "Queen should be worth more than rook",
 		},
 		{
 			name:           "Rook_vs_Bishop_Knight",
 			fen:            "4k1n1/3b4/8/8/8/8/4R3/4K3 w - - 0 1",
-			expectedWinner: "equal", // White R vs Black B+N (5 vs 3+3)
-			description:    "Rook vs Bishop+Knight roughly equal",
+			expectedWinner: "black",
+			description:    "Bishop and knight are worth more than a rook",
 		},
 		{
 			name:           "Three_Pawns_vs_Knight",
-			fen:            "8/8/8/8/8/2PPP3/8/1N2K2k w - - 0 1",
-			expectedWinner: "white", // 3 pawns(3) vs knight(3), but pawns can promote
-			description:    "Three pawns vs knight",
+			fen:            "n6k/8/8/2PPP3/2K5/8/8/8 w - - 0 1",
+			expectedWinner: "white",
+			description:    "Three advanced connected passers against a knight",
 		},
 		{
 			name:           "Queen_vs_Minor_Pieces",
@@ -304,7 +304,7 @@ func testPositionalUnderstanding(t *testing.T, score *PlayQualityScore) int {
 				return
 			}
 
-			engineMove := result.BestMove.ToString()
+			engineMove := MoveToSAN(result.BestMove, pos)
 
 			choseGoodMove := false
 			for _, goodMove := range test.goodMoves {
@@ -353,18 +353,17 @@ func testEndgameTechnique(t *testing.T, score *PlayQualityScore) int {
 		description string
 	}{
 		{
-			name:        "King_Activity_Endgame",
-			fen:         "8/8/8/8/8/8/4K3/4k3 w - - 0 1",
-			goodMoves:   []string{"Kd3", "Ke3", "Kf3"}, // Activate king
-			badMoves:    []string{"Kd1", "Kf1"},        // Passive play
-			description: "Should activate king in endgame",
+			name:        "Capture_Undefended_Queen",
+			fen:         "k7/8/8/8/4K3/4q3/8/8 w - - 0 1",
+			goodMoves:   []string{"Kxe3"},
+			description: "Should capture the undefended queen to draw",
 		},
 		{
-			name:        "Pawn_Promotion_Race",
-			fen:         "8/P7/8/8/8/8/7p/7K w - - 0 1",
-			goodMoves:   []string{"a8=Q"},                 // Promote to queen
-			badMoves:    []string{"a8=R", "a8=B", "a8=N"}, // Under-promote
-			description: "Should promote to queen when possible",
+			name:        "Promotion_Mate",
+			fen:         "k7/2P5/1K6/8/8/8/8/8 w - - 0 1",
+			goodMoves:   []string{"c8=Q#", "c8=R#"},
+			badMoves:    []string{"c8=B", "c8=N"},
+			description: "Should promote to a piece that delivers mate immediately",
 		},
 		{
 			name:        "King_and_Pawn_vs_King",
@@ -390,7 +389,7 @@ func testEndgameTechnique(t *testing.T, score *PlayQualityScore) int {
 				return
 			}
 
-			engineMove := result.BestMove.ToString()
+			engineMove := MoveToSAN(result.BestMove, pos)
 
 			choseGoodMove := false
 			for _, goodMove := range test.goodMoves {

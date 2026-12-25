@@ -294,7 +294,7 @@ func TestNGNN2TrainerParity(t *testing.T) {
 	t.Logf("%d exact trainer cases, H=%d NB=%d kernel=%s", len(fixture.Cases), n.hidden, n.buckets, ngnn1KernelBackend)
 }
 
-func TestNGNN2UCIAndFailClosed(t *testing.T) {
+func TestNGNN2UCIAndRejectedReload(t *testing.T) {
 	u := NewUCIEngine()
 	if err := u.searcher.ResizeHash(1); err != nil {
 		t.Fatal(err)
@@ -311,13 +311,16 @@ func TestNGNN2UCIAndFailClosed(t *testing.T) {
 	if u.searcher.SelectedEvaluatorBackend() != "ngnn2" || !strings.Contains(out.String(), "eval backend ngnn2") {
 		t.Fatal(out.String())
 	}
+	active := u.evaluatorConfigSnapshot()
+	out.Reset()
 	good[99] ^= 1
 	if err := os.WriteFile(path, good, 0600); err != nil {
 		t.Fatal(err)
 	}
 	u.handleCommand("setoption name EvalFile value "+path, &out)
-	if u.searcher.SelectedEvaluatorBackend() != "hce" || u.evaluatorConfigSnapshot().network != nil {
-		t.Fatal("corrupt reload retained stale NGNN2 weights")
+	if u.searcher.SelectedEvaluatorBackend() != "ngnn2" || u.evaluatorConfigSnapshot() != active ||
+		!strings.Contains(out.String(), "CRC mismatch; keeping current evaluator") {
+		t.Fatalf("rejected reload changed the active NGNN2 evaluator: %s", &out)
 	}
 }
 

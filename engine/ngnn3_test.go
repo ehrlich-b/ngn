@@ -174,6 +174,20 @@ func ngnn3TwoPassDelta(n *NGNN1Network, pos *Position, move Move) ngnn1Delta {
 	return d
 }
 
+func ngnn3PushedDelta(e *workerEvaluator, transition workerEvalMove) ngnn1Delta {
+	if !e.nnue.network.compactInput {
+		return transition.delta
+	}
+	pending := &e.nnue.pending[e.depth]
+	delta := e.nnue.compactDelta(e.depth, pending)
+	for p := range delta.contexts {
+		if delta.refreshMask&(1<<p) == 0 {
+			delta.contexts[p] = ngnn3Context{}
+		}
+	}
+	return delta
+}
+
 func TestNGNN3Validation(t *testing.T) {
 	good := ngnn3TestBytes(32, 8, 8, false)
 	for _, field := range [][2]uint32{
@@ -255,23 +269,27 @@ func TestNGNN3KingTransitionsAndSpecialMoves(t *testing.T) {
 			ngnn3Assert(t, e, pos)
 			for _, move := range GenerateLegalMoves(pos) {
 				tr := e.mustPrepareMove(pos, move)
-				if want := ngnn3TwoPassDelta(n, pos, move); tr.delta != want {
+				want := ngnn3TwoPassDelta(n, pos, move)
+				if n.ngnn3MoveDelta(pos, move) != want {
 					t.Fatalf("direct delta differs from ordinary-then-bucket delta: %s %s", fen, move.ToString())
 				}
 				// The opponent's own king never moves; only the mover can refresh.
-				if move.MovingPiece().Type() != King && tr.delta.refreshMask != 0 {
+				if move.MovingPiece().Type() != King && want.refreshMask != 0 {
 					t.Fatal("non-king move refreshed")
 				}
 				p := 0
 				if pos.Turn() == Black {
 					p = 1
 				}
-				if tr.delta.refreshMask&(1<<(1-p)) != 0 {
+				if want.refreshMask&(1<<(1-p)) != 0 {
 					t.Fatal("refreshed opponent perspective")
 				}
 				for visit := 0; visit < 2; visit++ {
 					ep, tag, clock, _ := pos.MakeMove(move)
 					e.mustPushMadeMove(pos, tr, move, tag, ep, clock)
+					if ngnn3PushedDelta(e, tr) != want {
+						t.Fatalf("pushed delta mismatch: %s %s", fen, move.ToString())
+					}
 					ngnn3Assert(t, e, pos)
 					e.mustPop()
 					pos.UnMakeMove(move, tag, ep, clock)
@@ -372,17 +390,21 @@ func TestNGNN3RandomGamesAndSymmetry(t *testing.T) {
 						}
 					}
 					tr := e.mustPrepareMove(pos, move)
-					if want := ngnn3TwoPassDelta(n, pos, move); tr.delta != want {
+					want := ngnn3TwoPassDelta(n, pos, move)
+					if n.ngnn3MoveDelta(pos, move) != want {
 						t.Fatalf("direct delta mismatch at game %d ply %d move %s", game, ply, move.ToString())
 					}
 					if move.MovingPiece().Type() == King {
 						kingMoves++
 					}
-					if tr.delta.refreshMask != 0 {
+					if want.refreshMask != 0 {
 						crossings++
 					}
 					ep, tag, clock, _ := pos.MakeMove(move)
 					e.mustPushMadeMove(pos, tr, move, tag, ep, clock)
+					if ngnn3PushedDelta(e, tr) != want {
+						t.Fatalf("pushed delta mismatch at game %d ply %d move %s", game, ply, move.ToString())
+					}
 					undos = append(undos, undo{move, ep, tag, clock})
 				}
 				for i := len(undos) - 1; i >= 0; i-- {
@@ -414,7 +436,14 @@ func TestNGNN3TrainerParity(t *testing.T) {
 		netPath = filepath.Join("..", "testdata", "ngnn3", "random_h32_k8_b8.nnue")
 		evalsPath = filepath.Join("..", "testdata", "ngnn3", "random_h32_k8_b8_evals.json")
 	}
-	raw, err := os.ReadFile(netPath)
+	// Select the embedded bytes to verify the release default against trainer cases.
+	var raw []byte
+	var err error
+	if netPath == "<embedded>" {
+		raw = DefaultNetBytes()
+	} else {
+		raw, err = os.ReadFile(netPath)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,12 +538,14 @@ func TestNGNN3UCIWorkersAndReload(t *testing.T) {
 		t.Fatal("reload retained old model")
 	}
 	ngnn3Assert(t, u.searcher.worker.evaluator, u.position)
+	current := u.evaluatorConfigSnapshot()
 	data[100] ^= 1
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	u.handleCommand("setoption name EvalFile value "+path, &out)
-	if u.searcher.SelectedEvaluatorBackend() != "hce" || u.evaluatorConfigSnapshot().network != nil {
-		t.Fatal("invalid NGNN3 reload retained model")
+	if u.searcher.SelectedEvaluatorBackend() != "ngnn3" || u.evaluatorConfigSnapshot() != current ||
+		!strings.Contains(out.String(), "CRC mismatch; keeping current evaluator") {
+		t.Fatal("rejected NGNN3 reload changed the active model")
 	}
 }

@@ -7,15 +7,17 @@ out=""
 binary="$repo/build/datagen"
 workers=14
 seed=$(date +%s%N)
+cpus=""
 args=()
 usage() {
-  printf '%s\n' 'Usage: datagen_run.sh -out DIR [-workers 14] [-seed BASE] [-bin PATH] [-net PATH] [-games N] [-nodes 5000] [-random-plies N] [-maxply 400] [-hash 16]'
+  printf '%s\n' 'Usage: datagen_run.sh -out DIR [-workers 14] [-cpus LIST] [-seed BASE] [-bin PATH] [-net PATH] [-games N] [-nodes 5000] [-random-plies N] [-maxply 400] [-hash 16]'
 }
 while (($#)); do
   if (($# < 2)); then usage >&2; exit 2; fi
   case "$1" in
     -out) out=$2 ;;
     -workers|-n) workers=$2 ;;
+    -cpus) cpus=$2 ;;
     -seed) seed=$2 ;;
     -bin) binary=$2 ;;
     -net|-games|-nodes|-random-plies|-maxply|-hash) args+=("$1" "$2") ;;
@@ -35,6 +37,21 @@ if ((workers < 1 || workers > 256 || seed < 0 || seed > 9223372036854775807-work
   printf '%s\n' 'Invalid worker count or seed range.' >&2; exit 2
 fi
 if [[ ! -x $binary ]]; then printf 'Missing executable: %s\n' "$binary" >&2; exit 2; fi
+worker_cpus=()
+if [[ -n $cpus ]]; then
+  if [[ ! $cpus =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]]; then usage >&2; exit 2; fi
+  IFS=, read -r -a worker_cpus <<< "$cpus"
+  if ((${#worker_cpus[@]} != workers)); then usage >&2; exit 2; fi
+  # Check uniqueness and inherited affinity before reserving a run directory.
+  python3 -B - "$cpus" <<'PY'
+import os
+import sys
+
+cpus = list(map(int, sys.argv[1].split(",")))
+if len(set(cpus)) != len(cpus) or not set(cpus) <= os.sched_getaffinity(0):
+    raise SystemExit("Specify distinct worker CPUs inside the caller's affinity")
+PY
+fi
 mkdir -p -- "$out"
 run=$(mktemp -d "$out/run-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 printf 'run_dir=%s\n' "$run"
@@ -48,7 +65,9 @@ trap stop_workers INT TERM
 for ((i=0; i<workers; i++)); do
   if ((stopping)); then break; fi
   worker_seed=$((seed+i))
-  GOMAXPROCS=1 "$binary" -out "$run/worker-$i-seed-$worker_seed.ngnp" -seed "$worker_seed" "${args[@]}" >"$run/worker-$i.log" 2>&1 &
+  launch=("$binary")
+  if ((${#worker_cpus[@]})); then launch=(taskset -c "${worker_cpus[i]}" "$binary"); fi
+  GOMAXPROCS=1 "${launch[@]}" -out "$run/worker-$i-seed-$worker_seed.ngnp" -seed "$worker_seed" "${args[@]}" >"$run/worker-$i.log" 2>&1 &
   pids+=("$!")
 done
 printf '%s\n' "${pids[@]}" >"$run/pids.txt"

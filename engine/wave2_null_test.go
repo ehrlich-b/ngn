@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -266,7 +269,7 @@ func TestWave2NullVerifySparseActual(t *testing.T) {
 			info.maxNodes = 2000
 			before := snapshotPVPosition(p)
 			prior := info.history.GetLastMovePlayed()
-			beta := info.evaluator.SearchSTM(p) - 100
+			beta := info.evaluator.searchStaticEval(p) - 100
 			var accumulator []int32
 			if info.evaluator.nnue != nil {
 				accumulator = append([]int32(nil), info.evaluator.nnue.at(0)...)
@@ -320,7 +323,23 @@ func TestWave2NullVerifyCancelDescendant(t *testing.T) {
 	t.Logf("H768 verification descendant cancellation: transitions=%d verify=%d cutoffs=%d", transitions, info.NullVerifySearches, info.NullMoveCutoffs)
 }
 
+// These historical search traces were recorded with the 0.4.0 network.
+// Keep their evaluator fixed when the release default changes.
+func wave2NullFixtureNet(t *testing.T) (*NGNN1Network, string) {
+	t.Helper()
+	raw, err := os.ReadFile("nets/ngn-h768-2dcb6d93.nnue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	net, err := ReadNGNN1(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return net, fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
 func TestWave2NullVerifyOffIdentity(t *testing.T) {
+	useV1Search(t)
 	originalSearchOptions(t)
 	old := W2NullVerify
 	W2NullVerify = 0
@@ -348,10 +367,7 @@ func TestWave2NullVerifyOffIdentity(t *testing.T) {
 	if len(baseline) != 4 {
 		t.Fatal("expected four baseline fixtures")
 	}
-	net, err := LoadDefaultNet()
-	if err != nil {
-		t.Fatal(err)
-	}
+	net, netSHA256 := wave2NullFixtureNet(t)
 	for _, want := range baseline {
 		e, err := NewSearchEngineWithHash(1)
 		if err != nil {
@@ -369,7 +385,7 @@ func TestWave2NullVerifyOffIdentity(t *testing.T) {
 		for _, m := range e.ExtractPVFromTT(p, info.BestMove, 4) {
 			pv = append(pv, m.ToString())
 		}
-		got := result{want.FEN, info.Depth, info.Nodes, info.QNodes, info.BestScore, info.BestMove.ToString(), pv, info.NullMoveTries, info.NullMoveCutoffs, DefaultNetSHA256, info.Stopped}
+		got := result{want.FEN, info.Depth, info.Nodes, info.QNodes, info.BestScore, info.BestMove.ToString(), pv, info.NullMoveTries, info.NullMoveCutoffs, netSHA256, info.Stopped}
 		if !reflect.DeepEqual(got, want) || info.NullVerifySearches != 0 {
 			t.Fatalf("off differs from starting head: got=%+v want=%+v", got, want)
 		}

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/ehrlich-b/ngn/engine"
 )
 
 func check(t *testing.T, req string) map[string]any {
@@ -32,7 +34,7 @@ func TestGameRules(t *testing.T) {
 	if got := check(t, `{"moves":["g1f3","g8f6","f3g1","f6g8","g1f3","g8f6","f3g1","f6g8"]}`); got["status"] != "repetition" {
 		t.Fatal(got)
 	}
-	if got := check(t, `{}`); got["network"] != "2dcb6d936c0275927cb9e881f42e22558e618ad7e6fd998df6c4e5046d42c443" {
+	if got := check(t, `{}`); got["network"] != engine.DefaultNetSHA256 {
 		t.Fatal(got)
 	}
 }

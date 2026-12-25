@@ -44,6 +44,7 @@ func resetMateProbe() {
 }
 
 func TestGame46HistoryFreeMateAndRecordedThreefold(t *testing.T) {
+	useV1Search(t)
 	// The current board alone makes e5e8 look mating. The full game history is
 	// deliberately absent from this child search, matching the TT/qsearch risk.
 	free, err := ParseFEN(game46FEN)

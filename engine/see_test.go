@@ -164,6 +164,7 @@ func TestSEEQuietMoves(t *testing.T) {
 // search and is controlled by the SEEPrune toggle (the mechanism check for the
 // cool loop — a correct SEE value is useless if it isn't wired into the tree).
 func TestSEEQuietPruningWired(t *testing.T) {
+	useV1Search(t)
 	// Kiwipete: a tactically dense middlegame with many quiet moves that hang a
 	// piece on their destination — guaranteed soft-hangs at the depth<=4 frontier.
 	const kiwipete = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
@@ -203,6 +204,7 @@ func TestSEEQuietPruningWired(t *testing.T) {
 // results to the transposition table (S3). A correct store is a no-op if it never
 // runs, so assert the counter is non-zero after a tactically dense search.
 func TestQSearchTTStoresWired(t *testing.T) {
+	useV1Search(t)
 	const kiwipete = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
 
 	defaultSearchEngine, _ = NewSearchEngineWithHash(DEFAULT_CACHE_SIZE)

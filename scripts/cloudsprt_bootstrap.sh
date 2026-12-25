@@ -24,7 +24,7 @@
 
 set -uo pipefail
 
-EMAIL=${EMAIL:-ehrlich.bryan@gmail.com}
+EMAIL=${EMAIL:?set EMAIL to the address for budget alerts}
 ACCT=$(aws sts get-caller-identity --query Account --output text) || { echo "no credentials?"; exit 1; }
 echo "account $ACCT, alerts to $EMAIL"
 

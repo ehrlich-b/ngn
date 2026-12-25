@@ -506,3 +506,63 @@ func TestTimeManagerSetMoveOverheadChecksBounds(t *testing.T) {
 		}
 	}
 }
+
+// A zero-increment final move gets the full bank minus emergency and overhead
+// as both limits. When the recorded bank is below those reserves, both limits
+// are the minimum search time (5 ms, at most a quarter of the bank), so the move
+// is still searched rather than the UCI layer's first legal move.
+func TestRepeatingMoveToGoOneUsesWholeUsableBank(t *testing.T) {
+	setTimeManagementOption(t, "TMCumulativeNodes", 0)
+	for _, tc := range []struct {
+		name           string
+		bank, overhead int
+		want           time.Duration
+	}{
+		{"40/60 boundary with UCI default overhead", 60000, 100, 59800 * time.Millisecond},
+		{"recorded move 80", 2853, 1000, 1753 * time.Millisecond},
+		{"bank below reserves", 1000, 1000, 5 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewTimeManager()
+			if err := manager.SetMoveOverhead(tc.overhead); err != nil {
+				t.Fatal(err)
+			}
+			manager.SetTimeControl(SearchParams{WhiteTime: tc.bank, BlackTime: tc.bank, MovesToGo: 1}, true)
+			if manager.softTime != tc.want || manager.hardTime != tc.want {
+				t.Fatalf("soft=%s hard=%s, want both %s", manager.softTime, manager.hardTime, tc.want)
+			}
+			t.Logf("bank %d ms, overhead %d ms: soft=%s hard=%s", tc.bank, tc.overhead, manager.softTime, manager.hardTime)
+		})
+	}
+}
+
+// "go movetime N" over 30 s keeps its full time less the move overhead; it used to be cut to 30 s.
+func TestMoveTimeHasNoThirtySecondCap(t *testing.T) {
+	manager := NewTimeManager()
+	if err := manager.SetMoveOverhead(100); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetTimeControl(SearchParams{MoveTime: 60000}, true)
+	if want := 59900 * time.Millisecond; manager.allocatedTime != want {
+		t.Fatalf("movetime 60000: allocated %s, want %s", manager.allocatedTime, want)
+	}
+}
+
+func TestMovesLeftHorizonEstimate(t *testing.T) {
+	saved := tmMovesLeft
+	defer func() { tmMovesLeft = saved }()
+	tm := NewTimeManager()
+	tm.gamePhase = Middlegame
+	tm.movesPlayed = 20
+	tmMovesLeft = 0
+	if got := tm.estimateMovesRemaining(); got != 10 {
+		t.Fatalf("0.4.0 estimate at move 20 = %d, want 10", got)
+	}
+	tmMovesLeft = 1
+	for _, c := range []struct{ moves, want int }{{0, 40}, {10, 35}, {30, 25}, {80, 25}} {
+		tm.movesPlayed = c.moves
+		if got := tm.estimateMovesRemaining(); got != c.want {
+			t.Errorf("horizon estimate at move %d = %d, want %d", c.moves, got, c.want)
+		}
+	}
+}

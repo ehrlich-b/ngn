@@ -247,7 +247,7 @@ func TestCachePackingPreservesAllValidMovesAndScores(t *testing.T) {
 		t.Fatal("nonpositive allocation")
 	}
 	cache := NewCache(1)
-	if cache.length*ttRecordBytes != 1024*1024 || len(cache.items)%ttWays != 0 {
+	if cache.length*ttRecordBytes != 1024*1024 || uint64(len(cache.clusters)*ttWays) != cache.length {
 		t.Fatal("allocation budget")
 	}
 }

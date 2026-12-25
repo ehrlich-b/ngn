@@ -25,8 +25,18 @@ to limit each attempt. `--net PATH` selects an NGN-produced net; omission uses
 HCE. The driver receives SIGTERM when the sum of 32-byte shard records reaches
 N, the time limit expires, or a disk guard fires. Whole-game writes and the
 sampling interval can overshoot N. Signals discard unfinished games and leave
-closed, hashed shards. With a target, a time-limited stop is unfinished and must
-be resumed; with only seconds, the timed generation is complete.
+closed, hashed shards. The final count of validated shards determines whether
+the target was reached, including records flushed during shutdown. A stop
+below target can be resumed. A timed run with no target completes at its time limit.
+
+For an exact board and side-to-move target, add `--distinct-boards` to
+`--positions N`. Labels and unstored move rights do not enter the key. The
+driver indexes new records as they arrive and counts earlier closed attempts on
+resume. The manifest retains both raw positions and distinct boards. Memory use
+grows with the number of distinct boards. Use `--worker-cpus` with one CPU per
+worker to pin each process within the driver's inherited affinity. An optional
+`--stop-at-epoch` sets a Unix-time stop signal for the current attempt and is
+recorded with its command. Reserve time after that timestamp for shard closure.
 
 Both Windows C: and the WSL filesystem must have >=6 GiB free by default.
 `--min-free-gib` changes the threshold; `--windows-mount` defaults to `/mnt/c`.

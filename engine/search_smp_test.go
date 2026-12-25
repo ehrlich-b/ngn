@@ -293,7 +293,7 @@ func TestAddSearchMonotonicCountersRequiresExplicitPolicy(t *testing.T) {
 		case field.Type.Kind() == reflect.Uint64:
 			dv.Field(i).SetUint(2)
 			sv.Field(i).SetUint(1)
-		case field.Name == "CutIdxHist" || field.Name == "BcutBand" || field.Name == "FmcBand" || field.Name == "CutMissByClass":
+		case field.Name == "CutIdxHist" || field.Name == "BcutBand" || field.Name == "FmcBand" || field.Name == "CutMissByClass" || field.Name == "CorrectionUpdates":
 			fillUint64Tree(dv.Field(i), 2)
 			fillUint64Tree(sv.Field(i), 1)
 		}
@@ -312,7 +312,7 @@ func TestAddSearchMonotonicCountersRequiresExplicitPolicy(t *testing.T) {
 			if dv.Field(i).Uint() != 3 {
 				t.Fatalf("counter %s was not explicitly merged", field.Name)
 			}
-		case field.Name == "CutIdxHist" || field.Name == "BcutBand" || field.Name == "FmcBand" || field.Name == "CutMissByClass":
+		case field.Name == "CutIdxHist" || field.Name == "BcutBand" || field.Name == "FmcBand" || field.Name == "CutMissByClass" || field.Name == "CorrectionUpdates":
 			requireUint64Tree(t, field.Name, dv.Field(i), 3)
 		}
 	}
@@ -323,15 +323,15 @@ func TestSearchNodePublisherConcurrentSnapshotsStayCoherent(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		for i := uint64(1); i <= 10000; i++ {
-			publisher.publish(i+1, i)
+			publisher.publish(i+1, i, i+2)
 		}
 		close(done)
 	}()
 	lastNodes := uint64(0)
 	for {
-		nodes, qnodes := publisher.load()
-		if qnodes > nodes || (nodes != 0 && nodes-qnodes != 1) {
-			t.Fatalf("incoherent published pair nodes/qnodes=%d/%d", nodes, qnodes)
+		nodes, qnodes, tbHits := publisher.load()
+		if qnodes > nodes || (nodes != 0 && (nodes-qnodes != 1 || tbHits-nodes != 1)) {
+			t.Fatalf("incoherent published counters nodes/qnodes/tbhits=%d/%d/%d", nodes, qnodes, tbHits)
 		}
 		if nodes < lastNodes {
 			t.Fatalf("published nodes regressed %d -> %d", lastNodes, nodes)

@@ -62,3 +62,33 @@ func TestSelectNextMoveIdentity(t *testing.T) {
 		}
 	}
 }
+
+// The search packs the first-maximum tie-break into the scores after the TT
+// move is hoisted, and leaves the consumed prefix untouched during selection.
+func TestSelectNextMoveByKeyIdentity(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261121))
+	for n := 1; n <= 256; n++ {
+		for start := 0; start < min(2, n); start++ {
+			moves := make([]Move, n)
+			scores := make([]int, n)
+			for j := range scores {
+				moves[j] = Move(j + 1)
+				// Sparse score bands exercise negative keys and frequent ties.
+				scores[j] = (rng.Intn(9) - 4) * 25000
+			}
+			wantMoves := append([]Move(nil), moves...)
+			wantScores := append([]int(nil), scores...)
+			best := materializeCaptureScores(moves, scores, start, nil)
+			for i := start; i < n; i++ {
+				selectNextMoveByKey(moves, scores, i, best)
+				selectNextMoveReference(wantMoves, wantScores, n, i)
+				if !reflect.DeepEqual(moves, wantMoves) {
+					t.Fatalf("length %d start %d step %d: moves %v want %v", n, start, i, moves, wantMoves)
+				}
+				if i+1 < n {
+					best = selectNextMoveKey(scores[i+1:])
+				}
+			}
+		}
+	}
+}

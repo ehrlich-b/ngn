@@ -147,7 +147,7 @@ func generateRandomValidPosition(rng *rand.Rand) *Position {
 
 	// Make a few random legal moves to create variation
 	for i := 0; i < rng.Intn(5); i++ {
-		moves := GenerateMoves(pos)
+		moves := GenerateLegalMoves(pos)
 		if len(moves) == 0 {
 			break
 		}

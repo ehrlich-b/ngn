@@ -4,10 +4,10 @@
 // to find because search params interact (LMR base couples with NMP R couples
 // with the futility/RFP margins). Each iteration perturbs theta by +/-c*delta,
 // sets theta+ on one engine process and theta- on the other via UCI setoption,
-// plays a color-balanced game pair at a real clock, and nudges theta toward
+// plays a color-balanced game pair at a real clock or fixed nodes, and nudges theta toward
 // whichever side scored (fishtest-style update).
 //
-// Real clock, not fixed nodes: most of these params (LMR/NMP/futility/singular)
+// Real clock by default: most of these params (LMR/NMP/futility/singular)
 // are node-SPENDING techniques, so a fixed-node budget would charge their nodes
 // without crediting the depth they buy — the wrong ruler. Real clock is correct.
 //
@@ -27,9 +27,11 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/rand"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,8 @@ import (
 const (
 	spsaAlpha = 0.602
 	spsaGamma = 0.101
+
+	defaultMaxMoves = 200
 )
 
 // pvar is one tunable parameter's running float theta plus its precomputed
@@ -64,13 +68,18 @@ func main() {
 
 func run() error {
 	var engineOptions optionFlags
+	var boxes boxFlags
+	flag.Var(&boxes, "box", "narrow a selected parameter to NAME=MIN:MAX (repeatable)")
 	flag.Var(&engineOptions, "engineoption", "UCI NAME=VALUE on both engines before readiness (repeatable, ordered)")
 	enginePath := flag.String("engine", "./build/ngn", "engine binary to tune (one process plays theta+, one plays theta-)")
 	tc := flag.String("tc", "10+0.1", "real clock SECONDS[+INC] (e.g. 10+0.1); search params are node-spending so real clock is the correct ruler")
+	nodes := flag.Int("nodes", 0, "fixed nodes per move; 0 uses the real clock")
+	pairAdmission := flag.Bool("pair-admission", false, "request each pair on the bidirectional stdin socket")
 	iters := flag.Int("iters", 12000, "SPSA iterations (each = one color-balanced game pair unless -single)")
 	chunkIters := flag.Int("chunk-iters", 0, "maximum new iterations this invocation; 0 runs the full schedule (unchanged on resume)")
 	single := flag.Bool("single", false, "one game per iteration instead of a color-balanced pair (2x faster, noisier gradient)")
 	pairs := flag.Int("pairs", 1, "concurrent perturbations averaged per iteration — parallelizes wall-clock K× and cuts gradient variance ~1/K (T8 campaign uses 4); 1 = the original sequential SPSA (identical rng stream)")
+	maxMoves := flag.Int("maxmoves", defaultMaxMoves, "maximum plies per game, including opening moves")
 	openingsFile := flag.String("openings", "", "opening book (one move-seq per line); default = built-in set")
 	outFile := flag.String("out", "output/spsa.jsonl", "checkpoint/history JSONL (also the -resume source)")
 	resume := flag.Bool("resume", false, "resume the exact recipe, theta and RNG from a versioned checkpoint in -out")
@@ -86,6 +95,12 @@ func run() error {
 	if *iters < 1 || *pairs < 1 || *report < 1 || !finite(*rEnd) || *rEnd <= 0 || !finite(*aFrac) || *aFrac < 0 {
 		return fmt.Errorf("iters, pairs, report and rend must be positive; afrac must be finite and nonnegative")
 	}
+	if *nodes < 0 {
+		return fmt.Errorf("nodes must be nonnegative")
+	}
+	if *maxMoves < 1 {
+		return fmt.Errorf("maxmoves must be positive")
+	}
 	if _, err := campaignEnd(1, *iters, *chunkIters, *report); err != nil {
 		return err
 	}
@@ -96,7 +111,7 @@ func run() error {
 	rng, source := newCampaignRNG(*seed)
 
 	// Build the parameter vector from the engine registry (single source of truth).
-	params, err := tuningParams(engine.TunableSearchParams, *paramNames)
+	params, err := tuningParams(engine.TunableSearchParams, *paramNames, boxes)
 	if err != nil {
 		return err
 	}
@@ -105,11 +120,7 @@ func run() error {
 	// at the end; a_k holds the per-iter step ~ rEnd*cEnd near convergence. cEnd
 	// auto-scales to each param's range so wide and narrow params move comparably.
 	A := *aFrac * float64(*iters)
-	for _, p := range params {
-		p.cEnd = math.Max(0.5, (p.max-p.min)/20.0)
-		p.cAmp = p.cEnd * math.Pow(float64(*iters), spsaGamma)
-		p.aGain = *rEnd * p.cEnd * p.cEnd * math.Pow(A+float64(*iters), spsaAlpha)
-	}
+	configureSchedule(params, *iters, A, *rEnd)
 
 	if *selftest {
 		runSelfTest(params, *iters, K, A, rng)
@@ -117,25 +128,39 @@ func run() error {
 	}
 
 	// --- real-game objective ---
-	tcTimeMs, tcIncMs := parseTC(*tc)
+	var tcTimeMs, tcIncMs int
+	budget := fmt.Sprintf("nodes=%d", *nodes)
+	if *nodes == 0 {
+		tcTimeMs, tcIncMs = parseTC(*tc)
+		budget = fmt.Sprintf("tc=%ds+%.1fs", tcTimeMs/1000, float64(tcIncMs)/1000)
+	}
 	openings, err := uci.LoadOpenings(*openingsFile)
 	if err != nil || len(openings) == 0 {
 		return fmt.Errorf("loading openings: %v (got %d)", err, len(openings))
 	}
+	if err := validateOpeningCap(openings, *maxMoves); err != nil {
+		return err
+	}
 	recipe, err := makeRecipe(*enginePath, openings, params, *iters, K, *single,
-		tcTimeMs, tcIncMs, *rEnd, *aFrac, *report, *seed, *lowPower, engineOptions...)
+		tcTimeMs, tcIncMs, *maxMoves, *rEnd, *aFrac, *report, *seed, *lowPower, engineOptions...)
 	if err != nil {
 		return err
 	}
+	recipe.Nodes = *nodes
 	startIter := 1
 	if *resume {
-		var saved int
-		saved, rng, source, err = loadCheckpoint(*outFile, params, recipe)
+		saved, err := loadCheckpoint(*outFile, params, recipe)
 		if err != nil {
 			return fmt.Errorf("resume refused: %w", err)
 		}
-		startIter = saved + 1
-		fmt.Printf("resumed exact recipe from iter %d (%s), RNG draws=%d\n", saved, *outFile, source.draws)
+		rng, source = saved.rng, saved.source
+		startIter = saved.iter + 1
+		if saved.legacyTunerSHA != "" {
+			fmt.Printf("resumed compatible v2 history from iter %d (%s), RNG draws=%d, v2 tuner SHA-256=%s\n",
+				saved.iter, *outFile, source.draws, saved.legacyTunerSHA)
+		} else {
+			fmt.Printf("resumed exact recipe from iter %d (%s), RNG draws=%d\n", saved.iter, *outFile, source.draws)
+		}
 	} else if err := prepareHistory(*outFile); err != nil {
 		return err
 	}
@@ -169,15 +194,44 @@ func run() error {
 		}
 	}
 
-	cfg := uci.GameConfig{TCTimeMs: tcTimeMs, TCIncMs: tcIncMs, MaxMoves: 200}
+	cfg := uci.GameConfig{TCTimeMs: tcTimeMs, TCIncMs: tcIncMs, MaxMoves: recipe.MaxMoves, Nodes: recipe.Nodes}
 
 	fmt.Printf("NGN joint search-param SPSA\n===========================\n")
-	fmt.Printf("engine=%s  params=%d  iters=%d (%s, %d/iter)  tc=%ds+%.1fs%s\n",
-		*enginePath, len(params), *iters, pairMode(*single), K, tcTimeMs/1000, float64(tcIncMs)/1000, uci.PowerNote(*lowPower))
+	fmt.Printf("engine=%s  params=%d  iters=%d (%s, %d/iter)  %s%s\n",
+		*enginePath, len(params), *iters, pairMode(*single), K, budget, uci.PowerNote(*lowPower))
 	fmt.Printf("openings=%d  out=%s  rend=%.3f  afrac=%.2f  seed=%d\n\n", len(openings), *outFile, *rEnd, *aFrac, *seed)
 	printTheta(params, "start")
 
 	plusPts, games, forfeits := 0.0, 0, 0 // health since last report: theta+ ~50%, forfeits ~0
+	var admissionMu sync.Mutex
+	var admissionErr error
+	var draining bool
+	admit := func() bool {
+		if !*pairAdmission {
+			return true
+		}
+		admissionMu.Lock()
+		defer admissionMu.Unlock()
+		if draining || admissionErr != nil {
+			return false
+		}
+		var reply [1]byte
+		if _, admissionErr = os.Stdin.Write([]byte{'?'}); admissionErr != nil {
+			return false
+		}
+		if _, admissionErr = io.ReadFull(os.Stdin, reply[:]); admissionErr != nil {
+			return false
+		}
+		switch reply[0] {
+		case '+':
+			return true
+		case '-':
+			draining = true
+		default:
+			admissionErr = fmt.Errorf("invalid pair admission reply %q", reply[0])
+		}
+		return false
+	}
 	// playBatch plays one iteration's K perturbations concurrently — worker j runs
 	// plusV[j] vs minusV[j] on its own process pair over opening opIdx[j] — and
 	// returns each pair's R in [-1,1] from theta+'s POV. The sign/opening draws
@@ -191,6 +245,9 @@ func run() error {
 			wg.Add(1)
 			go func(j int) {
 				defer wg.Done()
+				if !admit() {
+					return
+				}
 				w := workers[j]
 				setParams(w.plus, params, plusV[j])
 				setParams(w.minus, params, minusV[j])
@@ -234,6 +291,10 @@ func run() error {
 			}(j)
 		}
 		wg.Wait()
+		if draining || admissionErr != nil {
+			// A partial batch cannot update theta or advance the checkpoint.
+			return nil
+		}
 		return R
 	}
 
@@ -252,6 +313,12 @@ func run() error {
 	}
 
 	if err := runCampaign(params, startIter, endIter, A, rng, *report, K, len(openings), playBatch, onReport); err != nil {
+		if admissionErr != nil {
+			return fmt.Errorf("pair admission: %w", admissionErr)
+		}
+		if draining {
+			return nil
+		}
 		return err
 	}
 
@@ -261,6 +328,20 @@ func run() error {
 	}
 	fmt.Printf("\n=== FINAL VECTOR (gate on the GAUNTLET, not this run's score) ===\n")
 	printSetoptions(params)
+	return nil
+}
+
+func validateOpeningCap(openings [][]string, maxMoves int) error {
+	if maxMoves == defaultMaxMoves {
+		// Legacy campaigns replay the full opening before enforcing the cap.
+		return nil
+	}
+	for i, opening := range openings {
+		// FEN starts occupy one entry and always fit a positive cap.
+		if len(opening) > maxMoves {
+			return fmt.Errorf("opening entry %d has %d plies, exceeding -maxmoves %d", i+1, len(opening), maxMoves)
+		}
+	}
 	return nil
 }
 
@@ -279,6 +360,14 @@ func campaignEnd(start, total, chunk, report int) (int, error) {
 		return 0, fmt.Errorf("chunk ends at iter %d outside report cadence %d", end, report)
 	}
 	return end, nil
+}
+
+func configureSchedule(params []*pvar, iters int, A, rEnd float64) {
+	for _, p := range params {
+		p.cEnd = math.Max(0.5, (p.max-p.min)/20.0)
+		p.cAmp = p.cEnd * math.Pow(float64(iters), spsaGamma)
+		p.aGain = rEnd * p.cEnd * p.cEnd * math.Pow(A+float64(iters), spsaAlpha)
+	}
 }
 
 // runCampaign is the SPSA loop shared by the real and selftest objectives.

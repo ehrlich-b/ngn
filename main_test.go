@@ -16,6 +16,19 @@ func useProfile(t *testing.T, name string) {
 	releaseProfile = name
 }
 
+func embeddedNetBackend(t *testing.T) string {
+	t.Helper()
+	net, err := engine.LoadDefaultNet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var searcher engine.SearchEngine
+	if err := searcher.SelectNGNN1Evaluator(net); err != nil {
+		t.Fatal(err)
+	}
+	return searcher.SelectedEvaluatorBackend()
+}
+
 func TestRunDefaultEmbedsNNUEAndKeepsItForEchoedDefaults(t *testing.T) {
 	var output, errorOutput bytes.Buffer
 	input := "uci\neval\nsetoption name EvalFile value <embedded>\nsetoption name EvalFile value <empty>\nsetoption name EvalFile value\nsetoption name UseNNUE value true\nucinewgame\neval\n" +
@@ -29,11 +42,11 @@ func TestRunDefaultEmbedsNNUEAndKeepsItForEchoedDefaults(t *testing.T) {
 			t.Fatalf("missing %q in %s", option, output.String())
 		}
 	}
-	if got := strings.Count(output.String(), "info string eval backend ngnn3 "); got != 3 {
+	if got := strings.Count(output.String(), "info string eval backend "+embeddedNetBackend(t)+" "); got != 3 {
 		t.Fatalf("embedded network evaluations=%d, want 3: %s", got, output.String())
 	}
-	if !strings.Contains(output.String(), "using embedded network") || strings.Count(output.String(), "info string eval backend hce ") != 1 {
-		t.Fatalf("missing-file fallback or UseNNUE=false wrong: %s", output.String())
+	if !strings.Contains(output.String(), "keeping current evaluator") || strings.Count(output.String(), "info string eval backend hce ") != 1 {
+		t.Fatalf("missing-file retention or UseNNUE=false wrong: %s", output.String())
 	}
 }
 

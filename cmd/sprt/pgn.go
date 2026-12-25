@@ -13,8 +13,10 @@ import (
 // The collector is the sole writer. Replay happens after the clocked game.
 func writeGamePGN(out io.Writer, game gameOutcome, cfg runConfig) error {
 	fen := uci.StartFEN
+	openingPlies := len(game.game.opening)
 	if len(game.game.opening) == 1 && strings.Contains(game.game.opening[0], "/") {
 		fen = game.game.opening[0]
+		openingPlies = 0
 	}
 	pos, err := engine.ParseFEN(fen)
 	if err != nil {
@@ -32,14 +34,21 @@ func writeGamePGN(out io.Writer, game gameOutcome, cfg runConfig) error {
 			result = "1-0"
 		}
 	}
+	control := fmt.Sprintf("%g+%g", float64(cfg.tcTimeMs)/1000, float64(cfg.tcIncMs)/1000)
+	if cfg.tcMoves > 0 {
+		control = fmt.Sprintf("%d/%g", cfg.tcMoves, float64(cfg.tcTimeMs)/1000)
+	}
 	var text strings.Builder
 	for _, tag := range [][2]string{
 		{"Event", "NGN campaign"}, {"Site", "rig"}, {"Date", time.Now().Format("2006.01.02")},
-		{"Round", fmt.Sprintf("%d.%d", game.pairID+1, 1+btoi(!game.game.newIsWhite))},
+		{"Round", game.round()},
 		{"White", white}, {"Black", black}, {"Result", result}, {"Termination", game.res.Reason},
-		{"TimeControl", fmt.Sprintf("%g+%g", float64(cfg.tcTimeMs)/1000, float64(cfg.tcIncMs)/1000)},
+		{"TimeControl", control},
 	} {
 		fmt.Fprintf(&text, "[%s %q]\n", tag[0], tag[1])
+	}
+	if cfg.tcMoves > 0 {
+		fmt.Fprintf(&text, "[OpeningPlies \"%d\"]\n", openingPlies)
 	}
 	if fen != uci.StartFEN {
 		fmt.Fprintf(&text, "[SetUp \"1\"]\n[FEN %q]\n", fen)
@@ -73,9 +82,11 @@ func writeGamePGN(out io.Writer, game gameOutcome, cfg runConfig) error {
 	return err
 }
 
-func btoi(value bool) int {
-	if value {
-		return 1
+// round identifies a game within its PGN and clock sidecar.
+func (game gameOutcome) round() string {
+	color := 1
+	if !game.game.newIsWhite {
+		color = 2
 	}
-	return 0
+	return fmt.Sprintf("%d.%d", game.pairID+1, color)
 }

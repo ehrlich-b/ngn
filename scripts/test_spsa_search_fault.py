@@ -38,8 +38,9 @@ class SearchFaultTests(unittest.TestCase):
         self.book.write_text('7k/8/5KQ1/8/8/8/8/8 w - - 0 1\n')
 
     def command(self, root, history, count, resume):
+        # Exercise fault handling with one continuous parameter from the registry.
         args = [str(self.tuner), '-engine', str(self.engine), '-openings', str(self.book),
-                '-tc', '10+0.1', '-pairs', '2', '-iters', '1200', '-chunk-iters', str(count),
+                '-params', 'FutilityMargin', '-tc', '10+0.1', '-pairs', '2', '-iters', '1200', '-chunk-iters', str(count),
                 '-report', '1', '-lowpower=false', '-out', str(history)]
         return args + (['-resume'] if resume else [])
 
@@ -76,11 +77,16 @@ class SearchFaultTests(unittest.TestCase):
         self.assertIn('faulted game batch; theta and checkpoint unchanged', log)
 
     def test_resumed_search_error_preserves_exact_checkpoint(self):
-        history = self.root / 'spsa.jsonl'
-        subprocess.run(self.command(self.root, history, 2, False), check=True,
+        current = self.root / 'current-spsa.jsonl'
+        subprocess.run(self.command(self.root, current, 2, False), check=True,
                        stdout=subprocess.DEVNULL)
+        rows = [json.loads(line) for line in current.read_bytes().splitlines()]
+        self.assertEqual([row['iter'] for row in rows], [1, 2])
+        # The pinned controller reads v2 histories. Exercise the current tuner's
+        # real legacy-resume path with the same 200-ply recipe and RNG state.
+        history = self.root / 'legacy-spsa.jsonl'
+        history.write_text(''.join(json.dumps(dict(row, version=2)) + '\n' for row in rows))
         before = history.read_bytes()
-        self.assertEqual([json.loads(line)['iter'] for line in before.splitlines()], [1, 2])
         self.switch.write_text('fault\n')
         campaign = self.campaign()
         events = []
@@ -91,7 +97,7 @@ class SearchFaultTests(unittest.TestCase):
                 campaign.run_chunk(history, 100, True, 'resumed-fault')
         self.assertEqual(history.read_bytes(), before)
         self.assertNotIn('CHUNK_DONE', events)
-        self.assertIn('resumed exact recipe from iter 2 ',
+        self.assertIn('resumed compatible v2 history from iter 2 ',
                       (self.root / 'resumed-fault.log').read_text())
 
 

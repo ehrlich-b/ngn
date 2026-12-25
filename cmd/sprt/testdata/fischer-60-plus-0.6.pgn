@@ -1,0 +1,23 @@
+[Event "NGN campaign"]
+[Site "rig"]
+[Date "2026.11.22"]
+[Round "1.1"]
+[White "candidate"]
+[Black "base"]
+[Result "1/2-1/2"]
+[Termination "draw-rule"]
+[TimeControl "60+0.6"]
+
+1. Na3 h5 2. b3 Rh7 3. Nb5 g6 4. d4 c5 5. c4 a6 6. Nc3 cxd4 7. Qxd4 Bg7 8. Qd2 Nf6 9. Bb2 Qa5 10. Rb1 d6 11. a3 h4 12. h3 Bf5 13. e4 Bh6 14. f4 Nxe4 15. Nxe4 Qxd2+ 16. Nxd2 Bxb1 17. Nxb1 Bxf4 18. Nc3 Nd7 19. Nd5 Bg3+ 20. Kd1 Rc8 21. Nf3 Rh5 22. Be2 Rf5 23. Bd3 Rh5 24. Be2 Rf5 25. Ne3 Rf4 26. Bc1 Nf6 27. Nf1 Ne4 28. Bxf4 Nf2+ 29. Kc2 Nxh1 30. Bg5 d5 31. Kb1 dxc4 32. Nxg3 hxg3 33. bxc4 Rc6 34. Nd4 Rd6 35. Nb3 Nf2 36. Kc2 Nxh3 37. Bh4 Re6 38. Bf3 Nf4 39. Kd2 Nh5 40. Bg5 b6 41. Bb7 Rd6+ 42. Kc2 e5 43. a4 Nf4 44. Bh4 Nh5 45. Bg5 Kd7 46. Bxa6 Nf4 47. Bh4 Rd3 48. c5 Nxg2 49. Kxd3 Nxh4 50. Ke2 Kc7 51. Kf1 f5 52. cxb6+ Kxb6 53. Be2 g5 54. a5+ Kc6 55. a6 Kb6 56. Nc5 e4 57. Ne6 f4 58. Nxg5 f3 59. Bd1 Ng2 60. Nxe4 Ne3+ 61. Kg1 Nxd1 62. Nxg3 f2+ 63. Kf1 Kxa6 64. Ke2 Kb7 65. Kxd1 f1=Q+ 66. Nxf1 Kc7 67. Ng3 Kc6 68. Ne2 Kd5 69. Ng3 Ke6 70. Ne2 Ke7 71. Ng3 Kd7 72. Ne2 Kc7 73. Ng3 Kc6 74. Ne2 Kd5 75. Ng3 Ke6 76. Ne2 Ke7 77. Ng3 Kd7 78. Ne2 Kc7 79. Ng3 1/2-1/2
+
+[Event "NGN campaign"]
+[Site "rig"]
+[Date "2026.11.22"]
+[Round "1.2"]
+[White "base"]
+[Black "candidate"]
+[Result "1-0"]
+[Termination "checkmate"]
+[TimeControl "60+0.6"]
+
+1. Na3 h5 2. b3 Rh7 3. Nb5 g6 4. c4 c6 5. Nc3 d5 6. d4 Bf5 7. e3 h4 8. Bd3 e6 9. Nge2 h3 10. g3 Qf6 11. Bxf5 Qxf5 12. O-O Qf3 13. Nf4 Qxd1 14. Rxd1 g5 15. Nd3 f5 16. f3 Nd7 17. e4 dxe4 18. fxe4 Be7 19. a4 Nh6 20. a5 a6 21. Nf2 O-O-O 22. Ra2 Nf7 23. Na4 g4 24. d5 exd5 25. cxd5 Nfe5 26. Bf4 fxe4 27. Nxe4 Bb4 28. Re2 Re7 29. dxc6 bxc6 30. Nd6+ Bxd6 31. Rxd6 Nf3+ 32. Kf2 Rxe2+ 33. Kxe2 Re8+ 34. Kf2 Nde5 35. Nc5 Nxh2 36. Nxa6 Kb7 37. Nc5+ Ka7 38. Be3 Nhf3 39. Ne6+ Kb8 40. a6 Rh8 41. Rd1 Re8 42. b4 Rh8 43. a7+ Kb7 44. b5 c5 45. b6 Nc6 46. Nxc5+ Kxb6 47. Ne6+ Ka6 48. Ra1+ Kb5 49. Nc7+ Kc4 50. Rc1+ Kd3 51. Na6 Ke4 52. Rxc6 Rf8 53. Nb8 Nd2+ 54. Ke2 Nf1 55. Rc4+ Kf5 56. Rf4+ Kg6 57. Rxf1 h2 58. a8=Q Rxf1 59. Kxf1 Kg7 60. Bd4+ Kf8 61. Qd5 h1=Q+ 62. Qxh1 Kg8 63. Qd5+ Kf8 64. Bf6 Ke8 65. Qg8# 1-0

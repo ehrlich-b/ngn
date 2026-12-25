@@ -2,10 +2,12 @@
 import copy
 import datetime
 import fcntl
+import gzip
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -431,6 +433,339 @@ class RecipeTests(unittest.TestCase):
             self.assertTrue(config['Service']['ExecStart'].startswith('/usr/bin/python3 '))
             self.assertIn('match_queue.py run', config['Service']['ExecStart'])
             (root / 'syntax-check.txt').write_text('INI sections and execution/shutdown directives passed.\n')
+
+
+class RepeatingTests(unittest.TestCase):
+    def test_repeating_recipe_validation_and_dry_run(self):
+        root = proof_directory(self)
+        job = mq.read(mq.REPO / 'experiments/1112/repeating-fixtures/01-repeating.json')
+        path = root / 'job.json'
+        for tc in ('40/30', '1/0.001', '1000/86400', '3/31000'):
+            job['time_control'] = tc
+            path.write_text(json.dumps(job))
+            self.assertEqual(mq.load_job(path, mq.REPO)['time_control'], tc)
+        bad = ('0/30', '1001/30', '40/0', '40/30+1', '40/30/2', '40.0/30',
+               '40/NaN', '40/Inf', '40/0.000999999', '40/86400.000000000001',
+               '40/30.0000000000001', '1/86400', '3/32000', '9' * 400 + '/30', '40/' + '9' * 400)
+        jobs = root / 'jobs'
+        jobs.mkdir()
+        lock = root / 'lock'
+        lock.write_text('existing\n')
+        events = root / 'events'
+        env = mq.clean_env()
+        env.update(MATCH_QUEUE_LOCK=str(lock), MATCH_QUEUE_EVENTS=str(events))
+        for tc in bad:
+            with self.subTest(tc=tc):
+                job['time_control'] = tc
+                (jobs / 'job.json').write_text(json.dumps(job))
+                for dry in (True, False):
+                    argv = [sys.executable, str(RUNNER), 'run', '--once', '--jobs', str(jobs),
+                            '--output', str(root / 'runs'), '--ledger', str(root / 'ledger'),
+                            '--sprt', str(FIX / 'fake_sprt.py'), '--lock', str(lock)]
+                    result = subprocess.run(argv + (['--dry-run'] if dry else []),
+                                            env=env, text=True, capture_output=True, timeout=3)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('time_control', result.stderr)
+                    self.assertFalse(events.exists())
+                    self.assertFalse((root / 'ledger').exists())
+        result = subprocess.run([sys.executable, str(RUNNER), 'run', '--jobs',
+                                 'experiments/1112/repeating-fixtures', '--dry-run'],
+                                cwd=mq.REPO, env=mq.clean_env(), text=True,
+                                capture_output=True, check=True)
+        (root / 'repeating-dry-run.jsonl').write_text(result.stdout)
+
+    def test_interrupted_repeating_job_records_error(self):
+        runner = RunnerTests('test_bad_summary_or_failure_never_scored')
+        runner.setUp()
+        self.addCleanup(runner.doCleanups)
+        self.root = runner.root
+        # Keep existing fixture files; replace recipe content in this private
+        # synthetic input before any execution, without moving/deleting inputs.
+        for path in runner.jobs.glob('*.json'):
+            job = mq.read(path)
+            job.update(time_control='40/30', kind='aa-control')
+            path.write_text(json.dumps(job))
+        runner.argv[runner.argv.index('--sprt') + 1] = str(FIX / 'interrupt_sprt.py')
+        with (runner.root / 'controller.log').open('w') as log:
+            child = subprocess.Popen(runner.argv + ['--once'], env=runner.env,
+                                     stdout=log, stderr=subprocess.STDOUT)
+            try:
+                deadline = time.monotonic() + 4
+                while not runner.events.exists() or len(runner.events.read_text().splitlines()) < 2:
+                    if time.monotonic() > deadline:
+                        self.fail('fake harness failed to start')
+                    time.sleep(.01)
+                child.terminate()
+                child.wait(timeout=6)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        rows = mq.rows(runner.ledger)
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row['verdict'], 'ERROR')
+        self.assertTrue(any('interrupted' in f for f in row['faults']))
+        self.assertEqual(row['time_control'], '40/30')
+        self.assertEqual(row['recipe']['time_control'], '40/30')
+        self.assertEqual(row['harness_hash'], mq.sha(FIX / 'interrupt_sprt.py'))
+        with self.assertRaisesRegex(ValueError, 'recipe/time_control'):
+            mq.validate_row(dict(row, time_control='40/60'))
+        self.assertNotEqual(runner.run_once(check=False).returncode, 0)
+        self.assertEqual(len(mq.rows(runner.ledger)), 1)
+
+    def test_recovered_panic_is_an_error_even_with_a_terminal_result(self):
+        text = (FIX / 'fake_sprt.py').read_text().split("print('\'\'", 1)[1].rsplit("'\'\')", 1)[0]
+        for marker in ('NGN ENGINE PANIC #1', 'PANIC RECOVERED - CRASH ID #1'):
+            result = mq.summarize(text + '\n' + marker, 0, repeating=True)
+            self.assertEqual(result['verdict'], 'ERROR')
+            self.assertIn('harness/engine fault', result['faults'])
+
+    def test_repeating_strength_requires_control_ids(self):
+        job = mq.read(mq.REPO / 'experiments/1112/repeating-fixtures/01-repeating.json')
+        job['kind'] = 'strength'
+        root = proof_directory(self)
+        path = root / 'bad.json'
+        path.write_text(json.dumps(job))
+        with self.assertRaisesRegex(ValueError, 'control_jobs'):
+            mq.load_job(path, mq.REPO)
+
+    def test_fischer_queue_retains_original_ledger_and_arguments(self):
+        runner = RunnerTests('test_bad_summary_or_failure_never_scored')
+        runner.setUp()
+        self.addCleanup(runner.doCleanups)
+        runner.run_once()
+        actual = mq.rows(runner.ledger)[0]
+        self.assertEqual(actual['version'], 1)
+        self.assertNotIn('recipe', actual)
+        self.assertNotIn('-clocktrace', actual['argv'])
+        self.assertNotIn('-pgn', actual['argv'])
+
+
+class RepeatingStrengthGateTests(unittest.TestCase):
+    def test_distinct_audited_batches_launch_strength(self):
+        self.run_strength(range(50, 100))
+
+    def test_missing_or_invalid_control_artifacts_prevent_launch(self):
+        for fault, expected in (
+                ('missing PGN', 'games.pgn'),
+                ('missing trace', 'clock.jsonl.gz'),
+                ('bad gzip', 'failed audit'),
+                ('missing ply', 'clock trace missing searched PGN plies'),
+                ('bad bank', 'invalid clock trace'),
+                ('flag', 'invalid clock trace'),
+                ('wrong opening color', 'PGN opening differs between colors'),
+                ('wrong score bins', 'PGN and ledger results disagree'),
+                ('wrong harness', 'mismatched repeating A/A control')):
+            with self.subTest(fault=fault):
+                self.run_strength(range(50, 100), fault=fault, expected=expected)
+
+    def test_repeated_control_openings_prevent_launch(self):
+        for case, openings in (
+                ('same book', range(50)),
+                ('overlap with different book', range(49, 99)),
+                ('duplicate within one batch', [*range(50, 99), 98]),
+                ('same FEN position with different counters', range(50)),
+                ('same FEN position with split empty squares', range(50))):
+            with self.subTest(case=case):
+                self.run_strength(openings, fault=case, expected='repeated control opening')
+
+    def test_insufficient_or_biased_controls_prevent_launch(self):
+        self.run_strength(range(50, 99), expected='95% paired interval')
+        self.run_strength(range(50, 100), fault='biased', expected='95% paired interval')
+
+    def run_strength(self, second_openings, *, fault='', expected=''):
+        def pawn_rank(mask, pawn):
+            rank = ''.join(pawn if mask & (1 << file) else '1' for file in range(4)) + '1111'
+            return re.sub('1+', lambda match: str(len(match[0])), rank)
+
+        root = proof_directory(self)
+        jobs, output = root / 'jobs', root / 'runs'
+        jobs.mkdir()
+        lock, events, ledger = root / 'lock', root / 'events', root / 'ledger.jsonl'
+        lock.write_text('synthetic CPU lock\n')
+        harness = FIX / 'fake_sprt.py'
+        (root / 'synthetic-base').write_text('synthetic baseline binary identity\n')
+        (root / 'synthetic-net').write_text('synthetic net identity\n')
+        job = mq.read(mq.REPO / 'experiments/1112/repeating-fixtures/01-repeating.json')
+        role = job['base']
+        role.update(binary='synthetic-base', net=dict(path='synthetic-net', sha256=mq.sha(root / 'synthetic-net')))
+        job.update(id='strength', kind='strength', time_control='040/30.1259',
+                   base=role, candidate=role, control_jobs=['control-a', 'control-b'])
+        rows = []
+        for job_id, openings in zip(job['control_jobs'], (range(50), second_openings)):
+            recipe = copy.deepcopy(job)
+            recipe.pop('control_jobs')
+            games = 2 * len(openings)
+            recipe.update(id=job_id, kind='aa-control', min_games=games, max_games=games)
+            batch_fault = fault if job_id == 'control-b' or fault == 'biased' else ''
+            directory = output / job_id
+            directory.mkdir(parents=True)
+            fens, pgn, traces = [], [], []
+            for pair, index in enumerate(openings):
+                white = pawn_rank(index & 15, 'P')
+                black = pawn_rank(index >> 4, 'p')
+                halfmove = 1 if batch_fault == 'same FEN position with different counters' else 0
+                empty_rank = '44' if batch_fault == 'same FEN position with split empty squares' else '8'
+                fen = f'7k/{empty_rank}/{black}/8/8/{white}/6K1/R7 w - - {halfmove} 40'
+                fens.append(fen)
+                for color, (w, b) in enumerate((('candidate', 'base'), ('base', 'candidate')), 1):
+                    result = ('1-0' if color == 1 else '0-1') if batch_fault == 'biased' else '1/2-1/2'
+                    start = fen
+                    if batch_fault == 'wrong opening color' and pair == 0 and color == 2:
+                        start = fen.replace(' 0 40', ' 1 40')
+                    pgn.append(f'[Round "{pair+1}.{color}"]\n[White "{w}"]\n[Black "{b}"]\n'
+                               f'[Result "{result}"]\n[TimeControl "40/30.125"]\n[Termination "max-moves"]\n'
+                               f'[OpeningPlies "0"]\n[SetUp "1"]\n[FEN "{start}"]\n\n40. Ra2 {result}\n\n')
+                    traces.append(dict(pair=pair, new_is_white=color == 1, side='white', move=40,
+                                       movestogo=1, allotted_ms=30125, white_ms=30125, black_ms=30125,
+                                       elapsed_ms=5, remaining_ms=30120, renewal_ms=30125, after_ms=60245,
+                                       flag=False))
+            book = root / f'{job_id}.txt'
+            book.write_text('\n'.join(fens) + '\n')
+            recipe['book'] = dict(path=book.name, sha256=mq.sha(book))
+            if batch_fault != 'missing PGN':
+                (directory / 'games.pgn').write_text(''.join(pgn))
+            if batch_fault == 'bad bank':
+                traces[0]['after_ms'] += 1
+            if batch_fault == 'flag':
+                traces[0]['flag'] = True
+            if batch_fault == 'missing ply':
+                traces.pop()
+            trace_path = directory / 'clock.jsonl.gz'
+            if batch_fault == 'bad gzip':
+                trace_path.write_bytes(b'invalid gzip')
+            elif batch_fault != 'missing trace':
+                with gzip.open(trace_path, 'wt') as stream:
+                    stream.writelines(json.dumps(row) + '\n' for row in traces)
+            row = mq.rows(FIX / 'ledger.jsonl')[0]
+            row.update(version=2, job_id=job_id, recipe=recipe, job_hash=mq.identity(recipe),
+                       time_control=recipe['time_control'], log=str(directory / 'sprt.log'),
+                       games=games, pairs=len(openings), book_hash=recipe['book']['sha256'],
+                       binary_hash=dict(base=mq.sha(root / role['binary']), candidate=mq.sha(root / role['binary'])),
+                       harness_hash='f' * 64 if batch_fault == 'wrong harness' else mq.sha(harness),
+                       wdl=[games, 0, 0] if batch_fault == 'biased' else [0, games, 0],
+                       pair_counts=[0, 0, 0, 0, len(openings)] if batch_fault == 'biased'
+                       else [0, 0, len(openings), 0, 0])
+            if batch_fault == 'wrong score bins':
+                row['pair_counts'] = [1, 0, len(openings) - 2, 0, 1]
+            rows.append(row)
+        ledger.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        job['book'] = rows[0]['recipe']['book']
+        (jobs / 'job.json').write_text(json.dumps(job))
+        env = mq.clean_env()
+        env.update(MATCH_QUEUE_LOCK=str(lock), MATCH_QUEUE_EVENTS=str(events))
+        argv = [sys.executable, str(RUNNER), 'run', '--once', '--repo', str(root), '--jobs', str(jobs),
+                '--output', str(output), '--ledger', str(ledger), '--strength', str(root / 'strength.md'),
+                '--sprt', str(harness), '--lock', str(lock), '--cpus', str(min(os.sched_getaffinity(0)))]
+        result = subprocess.run(argv, env=env, text=True, capture_output=True, timeout=5)
+        if expected:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, result.stderr)
+            self.assertFalse(events.exists(), 'strength harness was launched')
+            self.assertFalse((output / 'strength').exists())
+            self.assertEqual(mq.rows(ledger), rows)
+            print(f'{fault or "198 games"}: rejected before harness launch ({expected})')
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([json.loads(line)['event'] for line in events.read_text().splitlines()],
+                             ['locked-start', 'locked-end'])
+            self.assertEqual([row['job_id'] for row in mq.rows(ledger)], [*job['control_jobs'], 'strength'])
+            print('200 games over 100 distinct audited openings: strength harness launched once')
+
+
+class RepeatingAuditTests(unittest.TestCase):
+    def test_receipt_rejects_faulted_trace_missing_pair_and_partial_control(self):
+        from scripts.audit_repeating import audit, audit_batch
+        root = proof_directory(self)
+        recipe = mq.read(mq.REPO / 'experiments/1112/repeating-fixtures/01-repeating.json')
+        role = recipe['base']
+        role['net']['path'] = 'synthetic-h768'
+        role['options'] = ['Threads=1','Hash=256']
+        recipe.update(base=role, candidate=role, min_games=4, max_games=4)
+        row = mq.rows(FIX / 'ledger.jsonl')[0]
+        row.update(version=2, recipe=recipe, time_control='40/30', job_id=recipe['id'],
+                   job_hash=mq.identity(recipe), games=4, pairs=2,
+                   pair_counts=[0, 0, 2, 0, 0], wdl=[0, 4, 0],
+                   harness_hash=mq.sha(FIX / 'fake_sprt.py'),
+                   binary_hash={r: mq.sha(mq.REPO / recipe[r]['binary']) for r in ('base', 'candidate')},
+                   log=str(root / 'sprt.log'))
+        ledger = root / 'ledger.jsonl'
+        ledger.write_text(json.dumps(row) + '\n')
+        pgn_games = []
+        traces = []
+        game_starts = []
+        for pair, (opening_tags, movetext, searched) in enumerate((
+                ('[OpeningPlies "1"]', '1. e4 e5 2. Nf3 Nc6 3. Bb5',
+                 [('black', 1), ('white', 2), ('black', 2), ('white', 3)]),
+                ('[OpeningPlies "0"]\n[SetUp "1"]\n[FEN "7k/8/8/8/8/8/6K1/R7 b - - 0 40"]',
+                 '40... Kh7 41. Ra2 Kh8 42. Ra3',
+                 [('black', 40), ('white', 41), ('black', 41), ('white', 42)]),
+        )):
+            for color, (white, black) in enumerate((('candidate', 'base'), ('base', 'candidate')), 1):
+                pgn_games.append(f'[Round "{pair+1}.{color}"]\n[White "{white}"]\n[Black "{black}"]\n'
+                                 '[Result "1/2-1/2"]\n[TimeControl "40/30"]\n[Termination "max-moves"]\n'
+                                 f'{opening_tags}\n\n{movetext} 1/2-1/2\n\n')
+                game_starts.append(len(traces))
+                banks = dict(white=30000, black=30000)
+                for side, move in searched:
+                    renewal = 30000 if move % 40 == 0 else 0
+                    after = banks[side] - 10 + renewal
+                    traces.append(dict(pair=pair, new_is_white=color == 1, side=side, move=move,
+                                       movestogo=40 - (move-1) % 40, allotted_ms=30000,
+                                       white_ms=banks['white'], black_ms=banks['black'], elapsed_ms=10,
+                                       remaining_ms=banks[side]-10, renewal_ms=renewal, after_ms=after, flag=False))
+                    banks[side] = after
+        # Workers can write the trace and PGN games in different orders.
+        pgn = ''.join(reversed(pgn_games))
+        pgn_path = root / 'games.pgn'
+        pgn_path.write_text(pgn)
+
+        def write_trace(rows):
+            with gzip.open(root / 'clock.jsonl.gz', 'wt') as out:
+                out.writelines(json.dumps(c) + '\n' for c in rows)
+
+        harness = FIX / 'fake_sprt.py'
+        write_trace(traces)
+        report, _ = audit(ledger, harness, 4)
+        self.assertEqual(report['status'], 'PASS')
+        self.assertEqual((report['searches'], report['renewals']), (16, 2))
+        self.assertLessEqual(report['elo_95'][0], 0)
+        self.assertGreaterEqual(report['elo_95'][1], 0)
+        self.assertEqual(audit(ledger, harness, 6)[0]['status'], 'PARTIAL')
+        seen_openings = set()
+        audit_batch(row, seen_openings)
+        with self.assertRaisesRegex(ValueError, 'repeated control opening.*pair 1'):
+            audit_batch(row, seen_openings)
+        for field, value in [('flag', True), ('renewal_ms', 30000), ('white_ms', 30001),
+                             ('elapsed_ms', 11), ('error', 'fixture')]:
+            with self.subTest(field=field):
+                write_trace([dict(traces[0], **{field: value}), *traces[1:]])
+                with self.assertRaisesRegex(ValueError, 'invalid clock trace'):
+                    audit(ledger, harness, 4)
+        for case, incomplete in (
+                ('one row per game', [traces[i] for i in game_starts]),
+                ('one side only', [c for c in traces if c['side'] == 'white']),
+                ('missing start', traces[1:]),
+                ('missing middle', traces[:1] + traces[2:]),
+                ('missing last', traces[:-1]),
+                ('duplicate last', traces + traces[-1:]),
+                ('unexpected pair', [dict(traces[0], pair=2), *traces[1:]]),
+                ('out of order', [traces[1], traces[0], *traces[2:]])):
+            with self.subTest(case=case):
+                write_trace(incomplete)
+                with self.assertRaisesRegex(ValueError, 'clock trace.*PGN ply|clock trace.*PGN plies'):
+                    audit(ledger, harness, 4)
+        write_trace(traces)
+        pgn_path.write_text(pgn.replace('1. e4 e5', '1. d4 e5', 1))
+        with self.assertRaisesRegex(ValueError, 'PGN opening differs between colors.*pair 1'):
+            audit(ledger, harness, 4)
+        pgn_path.write_text(pgn.replace('[Round "1.2"]', '[Round "1.1"]'))
+        with self.assertRaisesRegex(ValueError, 'pairs'):
+            audit(ledger, harness, 4)
+        pgn_path.write_text(pgn.replace('[OpeningPlies "1"]', '[OpeningPlies "2"]'))
+        with self.assertRaisesRegex(ValueError, 'clock trace.*PGN ply'):
+            audit(ledger, harness, 4)
 
 
 if __name__ == '__main__':
